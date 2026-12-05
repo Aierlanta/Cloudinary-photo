@@ -73,4 +73,25 @@ describe('middleware CORS & security headers', () => {
     expect(response.headers.get('Access-Control-Expose-Headers')).toContain('Retry-After');
     expect(response.headers.get('Access-Control-Allow-Headers')).toContain('X-Admin-Password');
   });
+
+  it('应保持 Edge Runtime 安全，不依赖 process.on 或 Node 侧安全模块', () => {
+    const originalProcessOn = process.on;
+    try {
+      (process as any).on = undefined;
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { middleware: isolatedMiddleware } = require('@/middleware');
+        const request = {
+          method: 'GET',
+          nextUrl: { pathname: '/api/health' },
+          headers: new Map()
+        } as any;
+        const response = isolatedMiddleware(request);
+        expect(response.headers.get('Content-Security-Policy')).toContain("default-src 'self'");
+        expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      });
+    } finally {
+      process.on = originalProcessOn;
+    }
+  });
 });

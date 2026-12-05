@@ -4,7 +4,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { setSecurityHeaders } from '@/lib/security';
+import { setSecurityHeaders } from '@/lib/security-headers';
 
 const EXPOSED_CORS_HEADERS =
   'Retry-After, X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-ID, X-Transfer-Mode, Content-Disposition';

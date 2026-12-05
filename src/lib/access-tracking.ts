@@ -285,7 +285,11 @@ export async function flushAccessTrackingQueue(): Promise<void> {
 }
 
 const ACCESS_TRACKING_SHUTDOWN_KEY = '__accessTrackingShutdownRegistered__';
-if (typeof process !== 'undefined' && !(globalThis as Record<string, unknown>)[ACCESS_TRACKING_SHUTDOWN_KEY]) {
+if (
+  typeof process !== 'undefined' &&
+  typeof process.on === 'function' &&
+  !(globalThis as Record<string, unknown>)[ACCESS_TRACKING_SHUTDOWN_KEY]
+) {
   (globalThis as Record<string, unknown>)[ACCESS_TRACKING_SHUTDOWN_KEY] = true;
   const drain = () => {
     void flushAccessTrackingQueue();

@@ -117,25 +117,31 @@ async function uploadImageMultiStorage(request: NextRequest): Promise<Response> 
       result: any;
     }> = [];
 
+    let resolvedBackupProvider: StorageProvider | undefined;
     if (uploadResult.primaryResult) {
       storageResults.push({
         provider: uploadResult.provider,
         result: uploadResult.primaryResult
       });
-    }
 
-    let resolvedBackupProvider: StorageProvider | undefined;
-    if (uploadResult.backupResult) {
-      // 仅查询一次存储配置；若故障转移导致主备相同则不重复记录为 backupProvider
-      const config = await storageDatabaseService.getStorageConfig();
-      const candidateBackup = config?.backupProvider || StorageProvider.TGSTATE;
-      if (candidateBackup !== uploadResult.provider) {
-        resolvedBackupProvider = candidateBackup;
-        storageResults.push({
-          provider: candidateBackup,
-          result: uploadResult.backupResult
-        });
+      if (uploadResult.backupResult) {
+        // 仅查询一次存储配置；若主备相同则不重复记录为 backupProvider
+        const config = await storageDatabaseService.getStorageConfig();
+        const candidateBackup = config?.backupProvider || StorageProvider.TGSTATE;
+        if (candidateBackup !== uploadResult.provider) {
+          resolvedBackupProvider = candidateBackup;
+          storageResults.push({
+            provider: candidateBackup,
+            result: uploadResult.backupResult
+          });
+        }
       }
+    } else if (uploadResult.backupResult) {
+      // 故障转移：uploadResult.backupResult 即为实际成功的唯一存储结果（对应 uploadResult.provider）
+      storageResults.push({
+        provider: uploadResult.provider,
+        result: uploadResult.backupResult
+      });
     }
 
     // 保存到数据库
