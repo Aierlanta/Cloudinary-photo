@@ -34,7 +34,7 @@ describe('swarm-node offline filtering', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it('会排除明确探测为 offline 的远端节点', async () => {
+  it('冷启动应 fail-open 不阻塞首包并在后台探测完成后排除 offline 远端节点', async () => {
     process.env.NODE_ID = 'local';
     process.env.PUBLIC_API_BASE_URL = 'http://localhost:3000';
     process.env.NEXT_PUBLIC_BACKEND_NODES = 'node-2|Node 2|http://node2.example.com';
@@ -43,7 +43,11 @@ describe('swarm-node offline filtering', () => {
       json: jest.fn()
     }) as unknown as typeof fetch;
 
-    const { getExplicitlyOfflineNodeIds } = loadModule();
+    const { getExplicitlyOfflineNodeIds, waitForNodeStatusRefresh } = loadModule();
+    // 冷启动立即放行，不阻塞首个公开请求
+    await expect(getExplicitlyOfflineNodeIds()).resolves.toEqual([]);
+    await waitForNodeStatusRefresh();
+    // 后台探测完成后，后续请求立即命中缓存排除离线节点
     await expect(getExplicitlyOfflineNodeIds()).resolves.toEqual(['node-2']);
     expect(global.fetch).toHaveBeenCalledWith(
       'http://node2.example.com/api/status?mode=summary',

@@ -46,10 +46,13 @@ export class BackupScheduler {
     // 立即执行一次备份检查
     this.performScheduledBackup();
 
-    // 设置定时器
+    // 设置定时器（unref 避免阻塞进程优雅退出）
     this.intervalId = setInterval(() => {
       this.performScheduledBackup();
     }, this.BACKUP_INTERVAL);
+    if (typeof this.intervalId.unref === 'function') {
+      this.intervalId.unref();
+    }
 
     this.isRunning = true;
   }

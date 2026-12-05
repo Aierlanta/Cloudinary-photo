@@ -14,8 +14,22 @@ const AUTO_GUARD_CHECK_INTERVAL_MS = 10000;
 const DEFAULT_GUARD_WINDOW_MINUTES = 5;
 const DEFAULT_GUARD_UNIQUE_IP_THRESHOLD = 50;
 
+type ParsedWhitelistRule =
+  | {
+      type: 'cidr';
+      kind: 'ipv4' | 'ipv6';
+      range: ipaddr.IPv4 | ipaddr.IPv6;
+      prefixLength: number;
+    }
+  | {
+      type: 'exact';
+      kind: 'ipv4' | 'ipv6';
+      normalized: string;
+    };
+
 interface RiskControlCache {
   value: RiskControlSnapshot;
+  parsedWhitelist: ParsedWhitelistRule[];
   expiresAt: number;
 }
 
@@ -98,6 +112,66 @@ export function isIPInCidr(ip: string, cidr: string): boolean {
     }
     const parsedCidrIp = ipaddr.parse(cidr);
     return parsedIp.kind() === parsedCidrIp.kind() && parsedIp.toNormalizedString() === parsedCidrIp.toNormalizedString();
+  } catch {
+    return false;
+  }
+}
+
+function compileWhitelistRules(
+  whitelist: Pick<IPWhitelistEntry, 'cidr' | 'isEnabled'>[]
+): ParsedWhitelistRule[] {
+  const rules: ParsedWhitelistRule[] = [];
+  for (const entry of whitelist) {
+    if (!entry.isEnabled) continue;
+    const raw = entry.cidr?.trim();
+    if (!raw) continue;
+    try {
+      if (raw.includes('/')) {
+        const [range, prefixLength] = ipaddr.parseCIDR(raw);
+        rules.push({
+          type: 'cidr',
+          kind: range.kind(),
+          range,
+          prefixLength
+        });
+      } else {
+        const parsed = ipaddr.parse(raw);
+        rules.push({
+          type: 'exact',
+          kind: parsed.kind(),
+          normalized: parsed.toNormalizedString()
+        });
+      }
+    } catch {
+      // 忽略无效条目
+    }
+  }
+  return rules;
+}
+
+function isIPInParsedWhitelist(ip: string, rules: ParsedWhitelistRule[]): boolean {
+  if (rules.length === 0) return false;
+  try {
+    const parsedIp = ipaddr.parse(ip);
+    const ipKind = parsedIp.kind();
+    let normalizedIp: string | null = null;
+
+    for (const rule of rules) {
+      if (rule.kind !== ipKind) continue;
+      if (rule.type === 'cidr') {
+        if (parsedIp.match(rule.range, rule.prefixLength)) {
+          return true;
+        }
+      } else {
+        if (normalizedIp === null) {
+          normalizedIp = parsedIp.toNormalizedString();
+        }
+        if (normalizedIp === rule.normalized) {
+          return true;
+        }
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -226,10 +300,10 @@ export async function deleteIPWhitelistEntry(id: string): Promise<void> {
   clearRiskControlCache();
 }
 
-export async function getRiskControlSnapshot(forceRefresh = false): Promise<RiskControlSnapshot> {
+async function getCachedRiskControlEntry(forceRefresh = false): Promise<RiskControlCache> {
   const now = Date.now();
   if (!forceRefresh && riskControlCache && now <= riskControlCache.expiresAt) {
-    return riskControlCache.value;
+    return riskControlCache;
   }
 
   const [config, whitelist] = await Promise.all([
@@ -237,15 +311,25 @@ export async function getRiskControlSnapshot(forceRefresh = false): Promise<Risk
     getIPWhitelistEntries()
   ]);
   const snapshot = { config, whitelist };
-  riskControlCache = {
+  const entry: RiskControlCache = {
     value: snapshot,
+    parsedWhitelist: compileWhitelistRules(whitelist),
     expiresAt: now + CONFIG_CACHE_TTL_MS
   };
-  return snapshot;
+  riskControlCache = entry;
+  return entry;
 }
 
-async function maybeTriggerAutomaticGuard(snapshot: RiskControlSnapshot): Promise<SecurityConfig> {
-  const { config, whitelist } = snapshot;
+export async function getRiskControlSnapshot(forceRefresh = false): Promise<RiskControlSnapshot> {
+  const entry = await getCachedRiskControlEntry(forceRefresh);
+  return entry.value;
+}
+
+async function maybeTriggerAutomaticGuard(
+  snapshot: RiskControlSnapshot,
+  parsedWhitelist: ParsedWhitelistRule[]
+): Promise<SecurityConfig> {
+  const { config } = snapshot;
   if (!config.guardAutoEnabled || config.guardEnabled) {
     return config;
   }
@@ -270,7 +354,7 @@ async function maybeTriggerAutomaticGuard(snapshot: RiskControlSnapshot): Promis
   });
   const nonWhitelistIpCount = uniqueIpRows
     .map((row) => row.ip)
-    .filter((ip) => !isIPWhitelisted(ip, whitelist)).length;
+    .filter((ip) => !isIPInParsedWhitelist(ip, parsedWhitelist)).length;
 
   if (nonWhitelistIpCount < config.guardTriggerUniqueIpThreshold) {
     return config;
@@ -290,13 +374,14 @@ async function maybeTriggerAutomaticGuard(snapshot: RiskControlSnapshot): Promis
 }
 
 export async function evaluatePublicRiskControl(ip: string): Promise<RiskControlDecision> {
-  const initialSnapshot = await getRiskControlSnapshot();
-  const activeConfig = await maybeTriggerAutomaticGuard(initialSnapshot);
+  const cacheEntry = await getCachedRiskControlEntry();
+  const initialSnapshot = cacheEntry.value;
+  const activeConfig = await maybeTriggerAutomaticGuard(initialSnapshot, cacheEntry.parsedWhitelist);
   const snapshot = activeConfig === initialSnapshot.config
     ? initialSnapshot
     : { ...initialSnapshot, config: activeConfig };
 
-  const isWhitelisted = isIPWhitelisted(ip, snapshot.whitelist);
+  const isWhitelisted = isIPInParsedWhitelist(ip, cacheEntry.parsedWhitelist);
   if (isWhitelisted) {
     return {
       isWhitelisted: true,

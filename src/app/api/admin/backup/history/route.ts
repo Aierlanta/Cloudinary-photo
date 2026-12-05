@@ -31,7 +31,7 @@ async function getBackupHistory(request: NextRequest): Promise<Response> {
     page,
     limit,
     level: undefined,
-    search: 'backup_operation'
+    type: 'backup_operation'
   });
 
   const backupHistory = logs.data
@@ -82,8 +82,8 @@ async function getBackupHistory(request: NextRequest): Promise<Response> {
       pagination: {
         page,
         limit,
-        total: backupHistory.length,
-        totalPages: Math.ceil(backupHistory.length / limit)
+        total: logs.total,
+        totalPages: logs.totalPages
       }
     }
   };

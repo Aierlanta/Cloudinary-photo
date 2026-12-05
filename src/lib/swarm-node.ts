@@ -233,8 +233,9 @@ export async function getExplicitlyOfflineNodeIds(request?: NextRequest): Promis
 
   const hasCachedStatuses = Object.keys(nodeStatusCache.statuses).length > 0;
   if (!hasCachedStatuses) {
-    const statuses = await ensureNodeStatusRefresh(request);
-    return collectOfflineNodeIds(statuses);
+    // 冷启动 fail-open：触发后台探测而不阻塞首个公开出图请求（避免 5s 超时拖慢首包）
+    void ensureNodeStatusRefresh(request).catch(() => {});
+    return [];
   }
 
   if (Date.now() > nodeStatusCache.expiresAt) {
@@ -242,6 +243,11 @@ export async function getExplicitlyOfflineNodeIds(request?: NextRequest): Promis
   }
 
   return collectOfflineNodeIds(nodeStatusCache.statuses);
+}
+
+/** 仅用于测试或主动预热：等待当前在途的节点状态刷新完成 */
+export async function waitForNodeStatusRefresh(request?: NextRequest): Promise<Record<string, BackendNodeHealthStatus>> {
+  return ensureNodeStatusRefresh(request);
 }
 
 function getConfiguredNodeById(nodeId: string | undefined, request?: NextRequest): BackendNodeInfo | null {

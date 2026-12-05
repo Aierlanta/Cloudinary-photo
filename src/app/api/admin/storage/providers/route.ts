@@ -6,6 +6,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isStorageEnabled, StorageProvider } from '@/lib/storage';
 import { getCurrentNode } from '@/lib/swarm-node';
+import { withAdminAuth } from '@/lib/auth';
+import { withSecurity } from '@/lib/security';
+import { withErrorHandler } from '@/lib/error-handler';
+
+export const dynamic = 'force-dynamic';
 
 interface StorageProviderInfo {
   id: string;
@@ -19,7 +24,7 @@ interface StorageProviderInfo {
  * GET /api/admin/storage/providers
  * 获取可用的图床服务提供商列表
  */
-export async function GET(request: NextRequest): Promise<Response> {
+async function getStorageProviders(request: NextRequest): Promise<Response> {
   const providers: StorageProviderInfo[] = [
     {
       id: 'cloudinary',
@@ -89,3 +94,11 @@ export async function GET(request: NextRequest): Promise<Response> {
 
   return NextResponse.json(response);
 }
+
+export const GET = withErrorHandler(
+  withSecurity({
+    rateLimit: 'admin',
+    allowedMethods: ['GET'],
+    enableAccessLog: false
+  })(withAdminAuth(getStorageProviders))
+);

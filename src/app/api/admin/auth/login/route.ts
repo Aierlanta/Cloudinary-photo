@@ -1,11 +1,12 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { cookies } from 'next/headers'
-import { generateSessionToken } from '@/lib/auth'
+import { generateSessionToken, timingSafePasswordEqual } from '@/lib/auth'
+import { withSecurity } from '@/lib/security'
 
 // 强制动态渲染
 export const dynamic = 'force-dynamic'
 
-export async function POST(request: Request) {
+async function loginHandler(request: Request | NextRequest): Promise<Response> {
   try {
     const { password } = await request.json()
 
@@ -24,7 +25,7 @@ export async function POST(request: Request) {
       )
     }
 
-    if (password !== adminPassword) {
+    if (typeof password !== 'string' || !timingSafePasswordEqual(password, adminPassword)) {
       return NextResponse.json(
         { message: '密码错误' },
         { status: 401 }
@@ -56,3 +57,12 @@ export async function POST(request: Request) {
     )
   }
 }
+
+export const POST = withSecurity({
+  rateLimit: {
+    windowMs: 60 * 1000,
+    maxRequests: 15,
+    message: '登录尝试过于频繁，请稍后再试'
+  },
+  enableAccessLog: false
+})(loginHandler)

@@ -69,8 +69,10 @@ export function getServerInitializationStatus(): { initialized: boolean } {
   };
 }
 
-// 在进程退出时清理资源
-if (typeof process !== 'undefined') {
+// 在进程退出时清理资源（使用全局符号守卫，防止 HMR 重复注册监听器）
+const SERVER_INIT_LISTENERS_SYMBOL = Symbol.for('cloudinary-photo.server-init.listeners');
+if (typeof process !== 'undefined' && !(globalThis as Record<symbol, unknown>)[SERVER_INIT_LISTENERS_SYMBOL]) {
+  (globalThis as Record<symbol, unknown>)[SERVER_INIT_LISTENERS_SYMBOL] = true;
   process.on('SIGINT', cleanupServer);
   process.on('SIGTERM', cleanupServer);
   process.on('exit', cleanupServer);

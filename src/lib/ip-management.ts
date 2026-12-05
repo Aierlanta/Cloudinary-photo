@@ -5,32 +5,124 @@
 
 import { prisma } from './prisma';
 
+const IP_CACHE_TTL_MS = 20_000;
+const MAX_IP_CACHE_ENTRIES = 5_000;
+
+interface BannedIPCacheEntry {
+  banned: boolean;
+  expiresAt: number | null;
+  cachedUntil: number;
+}
+
+type IPRateLimitRecord = Awaited<ReturnType<typeof prisma.iPRateLimit.findUnique>>;
+
+interface RateLimitCacheEntry {
+  value: IPRateLimitRecord;
+  cachedUntil: number;
+}
+
+const bannedIPCache = new Map<string, BannedIPCacheEntry>();
+const rateLimitCache = new Map<string, RateLimitCacheEntry>();
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_IP_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
+/**
+ * 清空 IP 管理内存缓存（供测试或运维手动刷新使用）
+ */
+export function clearIPManagementCache(): void {
+  bannedIPCache.clear();
+  rateLimitCache.clear();
+}
+
+/**
+ * 同步读取已缓存的 IP 速率限制配置（不触发数据库查询）
+ */
+export function getCachedIPRateLimit(ip: string): IPRateLimitRecord | undefined {
+  const cached = rateLimitCache.get(ip);
+  if (!cached) {
+    return undefined;
+  }
+  if (Date.now() > cached.cachedUntil) {
+    rateLimitCache.delete(ip);
+    return undefined;
+  }
+  return cached.value;
+}
+
 /**
  * 检查IP是否被封禁
  */
 export async function isIPBanned(ip: string): Promise<boolean> {
+  const now = Date.now();
+  const cached = bannedIPCache.get(ip);
+  if (cached && now <= cached.cachedUntil) {
+    if (!cached.banned) {
+      return false;
+    }
+    if (!cached.expiresAt || now <= cached.expiresAt) {
+      return true;
+    }
+    // 封禁已过期，失效缓存并走清理逻辑
+    bannedIPCache.delete(ip);
+  }
+
   try {
     const bannedIP = await prisma.bannedIP.findUnique({
       where: { ip },
     });
 
     if (!bannedIP) {
+      setBoundedCache(bannedIPCache, ip, {
+        banned: false,
+        expiresAt: null,
+        cachedUntil: now + IP_CACHE_TTL_MS,
+      });
       return false;
     }
 
     // 检查是否有过期时间
     if (bannedIP.expiresAt) {
-      const now = new Date();
-      if (now > bannedIP.expiresAt) {
-        // 已过期,自动解封
-        await prisma.bannedIP.delete({
-          where: { ip },
+      const expiresAtMs = bannedIP.expiresAt.getTime();
+      if (now > expiresAtMs) {
+        // 已过期，使用 deleteMany 避免并发解封触发 P2025
+        await prisma.bannedIP.deleteMany({
+          where: {
+            ip,
+            expiresAt: {
+              lt: new Date(now),
+            },
+          },
+        });
+        setBoundedCache(bannedIPCache, ip, {
+          banned: false,
+          expiresAt: null,
+          cachedUntil: now + IP_CACHE_TTL_MS,
         });
         return false;
       }
+      setBoundedCache(bannedIPCache, ip, {
+        banned: true,
+        expiresAt: expiresAtMs,
+        cachedUntil: Math.min(now + IP_CACHE_TTL_MS, expiresAtMs),
+      });
       return true;
     }
 
+    setBoundedCache(bannedIPCache, ip, {
+      banned: true,
+      expiresAt: null,
+      cachedUntil: now + IP_CACHE_TTL_MS,
+    });
     return true;
   } catch (error) {
     console.error('Failed to check if IP is banned:', error);
@@ -64,6 +156,7 @@ export async function banIP(
         expiresAt,
       },
     });
+    bannedIPCache.delete(ip);
   } catch (error) {
     console.error('Failed to ban IP:', error);
     throw error;
@@ -78,6 +171,7 @@ export async function unbanIP(ip: string): Promise<void> {
     await prisma.bannedIP.delete({
       where: { ip },
     });
+    bannedIPCache.delete(ip);
   } catch (error) {
     console.error('Failed to unban IP:', error);
     throw error;
@@ -131,6 +225,7 @@ export async function setIPRateLimit(
         maxTotal,
       },
     });
+    rateLimitCache.delete(ip);
   } catch (error) {
     console.error('Failed to set IP rate limit:', error);
     throw error;
@@ -141,10 +236,21 @@ export async function setIPRateLimit(
  * 获取IP的自定义速率限制
  */
 export async function getIPRateLimit(ip: string) {
+  const now = Date.now();
+  const cached = rateLimitCache.get(ip);
+  if (cached && now <= cached.cachedUntil) {
+    return cached.value;
+  }
+
   try {
-    return await prisma.iPRateLimit.findUnique({
+    const rateLimit = await prisma.iPRateLimit.findUnique({
       where: { ip },
     });
+    setBoundedCache(rateLimitCache, ip, {
+      value: rateLimit,
+      cachedUntil: now + IP_CACHE_TTL_MS,
+    });
+    return rateLimit;
   } catch (error) {
     console.error('Failed to get IP rate limit:', error);
     return null;
@@ -159,6 +265,7 @@ export async function removeIPRateLimit(ip: string): Promise<void> {
     await prisma.iPRateLimit.delete({
       where: { ip },
     });
+    rateLimitCache.delete(ip);
   } catch (error) {
     console.error('Failed to remove IP rate limit:', error);
     throw error;
@@ -182,14 +289,17 @@ export async function getAllIPRateLimits() {
 /**
  * 检查IP是否超过总访问量限制
  */
-export async function checkIPTotalLimit(ip: string): Promise<{
+export async function checkIPTotalLimit(
+  ip: string,
+  preloadedRateLimit?: IPRateLimitRecord
+): Promise<{
   exceeded: boolean;
   current: number;
   limit?: number;
 }> {
   try {
-    // 获取IP的自定义限制
-    const rateLimit = await getIPRateLimit(ip);
+    // 复用调用方已查询的自定义限流配置，避免同一次请求重复查库
+    const rateLimit = arguments.length >= 2 ? preloadedRateLimit : await getIPRateLimit(ip);
 
     if (!rateLimit || !rateLimit.maxTotal) {
       return { exceeded: false, current: 0 };
@@ -216,17 +326,17 @@ export async function checkIPTotalLimit(ip: string): Promise<{
  * 增加IP的总访问计数
  * 在记录访问日志后调用
  */
-export async function incrementIPTotalAccess(ip: string): Promise<void> {
+export async function incrementIPTotalAccess(ip: string, delta: number = 1): Promise<void> {
+  const safeDelta = Number.isFinite(delta) && delta > 0 ? Math.floor(delta) : 1;
   try {
     await prisma.iPTotalAccess.upsert({
       where: { ip },
-      create: { ip, count: 1 },
-      update: { count: { increment: 1 } },
+      create: { ip, count: safeDelta },
+      update: { count: { increment: safeDelta } },
     });
   } catch (error) {
     console.error(`Failed to increment IP total access for IP: ${ip}`, error);
     // 计数失败不影响主流程,只记录错误
-    // TODO: 考虑实现重试机制或后台对账任务以确保数据一致性
   }
 }
 
@@ -298,6 +408,9 @@ export async function cleanupExpiredBans(): Promise<number> {
         },
       },
     });
+    if (result.count > 0) {
+      bannedIPCache.clear();
+    }
 
     return result.count;
   } catch (error) {

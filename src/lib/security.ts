@@ -9,8 +9,25 @@ import { isIPBanned, getIPRateLimit, checkIPTotalLimit } from './ip-management';
 import { logAccess } from './access-tracking';
 import { evaluatePublicRiskControl, GUARD_RATE_LIMIT } from './risk-control';
 
-// 限流存储 (内存存储，生产环境建议使用Redis)
+// 限流存储 (内存存储，带上限与均摊清理，生产多实例环境建议使用Redis)
 const rateLimitStore = new Map<string, { count: number; resetTime: number }>();
+const RATE_LIMIT_MAX_ENTRIES = 50_000;
+const RATE_LIMIT_CLEANUP_INTERVAL_MS = 30_000;
+const RATE_LIMIT_CLEANUP_WRITE_THRESHOLD = 500;
+let lastRateLimitCleanupAt = 0;
+let rateLimitWritesSinceCleanup = 0;
+
+const DEFAULT_UPLOAD_RATE_LIMIT_MAX = 180;
+
+function parsePositiveIntegerEnv(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function getUploadRateLimitMax(): number {
+  return parsePositiveIntegerEnv(process.env.UPLOAD_RATE_LIMIT_MAX, DEFAULT_UPLOAD_RATE_LIMIT_MAX);
+}
 
 /**
  * 限流配置
@@ -45,13 +62,28 @@ const DEFAULT_RATE_LIMITS: Record<string, RateLimitConfig> = {
     maxRequests: 120,
     message: '管理API请求过于频繁，请稍后再试'
   },
-  // 上传API限流 - 每分钟20次请求（支持批量上传）
+  // 上传API限流 - 默认每分钟180次请求（支持批量上传，可通过 UPLOAD_RATE_LIMIT_MAX 配置）
   upload: {
     windowMs: 60 * 1000,
-    maxRequests: 20,
+    maxRequests: DEFAULT_UPLOAD_RATE_LIMIT_MAX,
     message: '上传请求过于频繁，请稍后再试'
   }
 };
+
+function resolveRateLimitConfig(
+  rateLimitOption: keyof typeof DEFAULT_RATE_LIMITS | RateLimitConfig
+): RateLimitConfig {
+  if (typeof rateLimitOption !== 'string') {
+    return rateLimitOption;
+  }
+  if (rateLimitOption === 'upload') {
+    return {
+      ...DEFAULT_RATE_LIMITS.upload,
+      maxRequests: getUploadRateLimitMax()
+    };
+  }
+  return DEFAULT_RATE_LIMITS[rateLimitOption] ?? DEFAULT_RATE_LIMITS.public;
+}
 
 function collectConfiguredConnectOrigins(): string[] {
   const origins = new Set<string>();
@@ -96,40 +128,108 @@ function collectConfiguredConnectOrigins(): string[] {
   return Array.from(origins);
 }
 
+let cachedCspEnvFingerprint: string | null = null;
+let cachedCspHeaderValue: string = '';
+
+function getCspHeaderValue(): string {
+  const tgStateBaseUrl = process.env.TGSTATE_BASE_URL || '';
+  const corsOrigins = process.env.CORS_ALLOWED_ORIGINS || '';
+  const publicBase = process.env.PUBLIC_API_BASE_URL || '';
+  const nextPublicBase = process.env.NEXT_PUBLIC_PUBLIC_API_BASE_URL || '';
+  const rawNodes = process.env.NEXT_PUBLIC_BACKEND_NODES || '';
+  const fingerprint = `${tgStateBaseUrl}\0${corsOrigins}\0${publicBase}\0${nextPublicBase}\0${rawNodes}`;
+
+  if (cachedCspEnvFingerprint === fingerprint) {
+    return cachedCspHeaderValue;
+  }
+
+  let tgStateDomain = '';
+  if (tgStateBaseUrl) {
+    try {
+      tgStateDomain = new URL(tgStateBaseUrl).origin;
+    } catch {
+      // 忽略非法 TGSTATE_BASE_URL，避免崩溃
+    }
+  }
+  const configuredConnectOrigins = collectConfiguredConnectOrigins();
+  const extraOrigins = configuredConnectOrigins.length ? ` ${configuredConnectOrigins.join(' ')}` : '';
+
+  cachedCspHeaderValue = `
+      default-src 'self';
+      img-src 'self' https: data: blob:${extraOrigins};
+      connect-src 'self' https://api.telegram.org https://res.cloudinary.com${tgStateDomain ? ` ${tgStateDomain}` : ''}${extraOrigins};
+      script-src 'self' 'unsafe-inline' 'unsafe-eval';
+      style-src 'self' 'unsafe-inline';
+      font-src 'self' data:;
+    `.replace(/\n/g, '');
+  cachedCspEnvFingerprint = fingerprint;
+  return cachedCspHeaderValue;
+}
+
 /**
  * 获取客户端IP地址
  */
 function getClientIP(request: NextRequest): string {
+  const headers = request?.headers;
+  if (!headers || typeof headers.get !== 'function') {
+    return 'unknown';
+  }
   // 检查各种可能的IP头
-  const forwarded = request.headers.get('x-forwarded-for');
+  const forwarded = headers.get('x-forwarded-for');
   if (forwarded) {
     return forwarded.split(',')[0].trim();
   }
-  
-  const realIP = request.headers.get('x-real-ip');
+
+  const realIP = headers.get('x-real-ip');
   if (realIP) {
     return realIP;
   }
-  
-  const cfConnectingIP = request.headers.get('cf-connecting-ip');
+
+  const cfConnectingIP = headers.get('cf-connecting-ip');
   if (cfConnectingIP) {
     return cfConnectingIP;
   }
-  
+
   // 回退到默认值
   return 'unknown';
 }
 
 /**
- * 清理过期的限流记录
+ * 清理过期的限流记录（均摊周期触发 + 上限 LRU 驱逐）
  */
-function cleanupExpiredEntries(): void {
-  const now = Date.now();
+function maybeCleanupRateLimitStore(now: number): void {
+  rateLimitWritesSinceCleanup += 1;
+  const shouldSweep =
+    rateLimitStore.size >= RATE_LIMIT_MAX_ENTRIES ||
+    rateLimitWritesSinceCleanup >= RATE_LIMIT_CLEANUP_WRITE_THRESHOLD ||
+    now - lastRateLimitCleanupAt >= RATE_LIMIT_CLEANUP_INTERVAL_MS;
+
+  if (!shouldSweep) {
+    return;
+  }
+
+  lastRateLimitCleanupAt = now;
+  rateLimitWritesSinceCleanup = 0;
+
   for (const [key, data] of rateLimitStore.entries()) {
     if (now > data.resetTime) {
       rateLimitStore.delete(key);
     }
   }
+
+  while (rateLimitStore.size >= RATE_LIMIT_MAX_ENTRIES) {
+    const oldestKey = rateLimitStore.keys().next().value;
+    if (oldestKey === undefined) break;
+    rateLimitStore.delete(oldestKey);
+  }
+}
+
+function setRateLimitEntry(key: string, entry: { count: number; resetTime: number }, now: number): void {
+  maybeCleanupRateLimitStore(now);
+  if (rateLimitStore.has(key)) {
+    rateLimitStore.delete(key);
+  }
+  rateLimitStore.set(key, entry);
 }
 
 function chooseStricterRateLimit(base: RateLimitConfig, candidate: RateLimitConfig): RateLimitConfig {
@@ -162,8 +262,11 @@ export function rateLimit(config: RateLimitConfig, options?: { enableRiskControl
       };
     }
 
+    // 单次查询自定义限流配置并复用给总量限制检查（避免每请求查库两次）
+    const customLimit = await getIPRateLimit(clientIP);
+
     // 检查IP总访问量限制
-    const totalLimit = await checkIPTotalLimit(clientIP);
+    const totalLimit = await checkIPTotalLimit(clientIP, customLimit);
     if (totalLimit.exceeded) {
       return {
         allowed: false,
@@ -186,8 +289,6 @@ export function rateLimit(config: RateLimitConfig, options?: { enableRiskControl
       };
     }
 
-    // 获取IP的自定义速率限制
-    const customLimit = await getIPRateLimit(clientIP);
     let effectiveConfig = customLimit ? {
       windowMs: customLimit.windowMs,
       maxRequests: customLimit.maxRequests,
@@ -197,18 +298,16 @@ export function rateLimit(config: RateLimitConfig, options?: { enableRiskControl
       effectiveConfig = chooseStricterRateLimit(effectiveConfig, GUARD_RATE_LIMIT);
     }
 
-    const key = `${clientIP}:${request.nextUrl.pathname}`;
+    const pathname = request?.nextUrl?.pathname || '/';
+    const key = `${clientIP}:${pathname}`;
     const now = Date.now();
-
-    // 清理过期记录
-    cleanupExpiredEntries();
 
     const existing = rateLimitStore.get(key);
 
     if (!existing || now > existing.resetTime) {
       // 新的时间窗口
       const resetTime = now + effectiveConfig.windowMs;
-      rateLimitStore.set(key, { count: 1, resetTime });
+      setRateLimitEntry(key, { count: 1, resetTime }, now);
       return {
         allowed: true,
         remaining: effectiveConfig.maxRequests - 1,
@@ -226,9 +325,9 @@ export function rateLimit(config: RateLimitConfig, options?: { enableRiskControl
       };
     }
 
-    // 增加计数
+    // 增加计数并刷新 LRU 位置
     existing.count++;
-    rateLimitStore.set(key, existing);
+    setRateLimitEntry(key, existing, now);
 
     return {
       allowed: true,
@@ -246,7 +345,7 @@ export function createRateLimitResponse(
   resetTime: number,
   remaining: number = 0
 ): Response {
-  const resetTimeSeconds = Math.ceil((resetTime - Date.now()) / 1000);
+  const resetTimeSeconds = Math.max(1, Math.ceil((resetTime - Date.now()) / 1000));
   
   return new Response(
     JSON.stringify({
@@ -281,22 +380,8 @@ export function setSecurityHeaders(response: Response): Response {
   response.headers.set('X-Frame-Options', 'DENY');
   response.headers.set('X-XSS-Protection', '1; mode=block');
   
-  // 内容安全策略
-  const tgStateBaseUrl = process.env.TGSTATE_BASE_URL || '';
-  const tgStateDomain = tgStateBaseUrl ? new URL(tgStateBaseUrl).origin : '';
-  const configuredConnectOrigins = collectConfiguredConnectOrigins();
-
-  response.headers.set(
-    'Content-Security-Policy',
-    `
-      default-src 'self';
-      img-src 'self' https: data: blob:${configuredConnectOrigins.length ? ` ${configuredConnectOrigins.join(' ')}` : ''};
-      connect-src 'self' https://api.telegram.org https://res.cloudinary.com${tgStateDomain ? ` ${tgStateDomain}` : ''}${configuredConnectOrigins.length ? ` ${configuredConnectOrigins.join(' ')}` : ''};
-      script-src 'self' 'unsafe-inline' 'unsafe-eval';
-      style-src 'self' 'unsafe-inline';
-      font-src 'self' data:;
-    `.replace(/\n/g, '')
-  );
+  // 内容安全策略（缓存构建结果，避免每请求重复解析环境变量与 JSON）
+  response.headers.set('Content-Security-Policy', getCspHeaderValue());
   
   // 严格传输安全
   if (process.env.NODE_ENV === 'production') {
@@ -403,18 +488,20 @@ export function withSecurity(options: {
       const request = args[0] as NextRequest;
       const clientIP = getClientIP(request);
       // 记录访问日志时包含查询参数，便于在风控热门路径中区分不同参数组合
-      const pathWithQuery = request.nextUrl.pathname + request.nextUrl.search;
-      const method = request.method;
-      const userAgent = request.headers.get('user-agent');
+      const pathname = request?.nextUrl?.pathname || '';
+      const search = request?.nextUrl?.search || '';
+      const pathWithQuery = pathname + search;
+      const method = request?.method || 'GET';
+      const userAgent = request?.headers?.get?.('user-agent') ?? null;
 
       try {
         // 验证HTTP方法
-        if (options.allowedMethods) {
+        if (options.allowedMethods && request?.method) {
           validateMethod(request, options.allowedMethods);
         }
 
         // 验证Content-Type
-        if (options.allowedContentTypes && request.method !== 'GET') {
+        if (options.allowedContentTypes && method !== 'GET') {
           validateContentType(request, options.allowedContentTypes);
         }
 
@@ -425,9 +512,7 @@ export function withSecurity(options: {
 
         // 应用限流
         if (options.rateLimit) {
-          const config = typeof options.rateLimit === 'string'
-            ? DEFAULT_RATE_LIMITS[options.rateLimit]
-            : options.rateLimit;
+          const config = resolveRateLimitConfig(options.rateLimit);
           const enableRiskControl = options.rateLimit === 'public';
 
           const rateLimitResult = await rateLimit(config, { enableRiskControl })(request);
@@ -454,7 +539,7 @@ export function withSecurity(options: {
           // 添加限流头到响应
           const response = await handler(...args);
           response.headers.set('X-RateLimit-Remaining', rateLimitResult.remaining.toString());
-          response.headers.set('X-RateLimit-Reset', Math.ceil((rateLimitResult.resetTime - Date.now()) / 1000).toString());
+          response.headers.set('X-RateLimit-Reset', Math.max(1, Math.ceil((rateLimitResult.resetTime - Date.now()) / 1000)).toString());
 
           // 记录成功的访问
           if (options.enableAccessLog !== false) {
@@ -599,6 +684,8 @@ export function getRateLimitStats(): Array<{
  */
 export function clearRateLimitStore(): void {
   rateLimitStore.clear();
+  lastRateLimitCleanupAt = 0;
+  rateLimitWritesSinceCleanup = 0;
 }
 
 export function createSecurityBlockResponse(message: string, statusCode: number = 403): Response {

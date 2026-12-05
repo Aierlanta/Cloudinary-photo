@@ -41,26 +41,21 @@ interface StatsResponse {
 async function getStats(_request: NextRequest): Promise<Response> {
   const metrics = createRequestMetrics('/api/admin/stats');
 
-  // 获取基础统计
-  const stats = await metrics.time('db.base_stats', async () => databaseService.getStats(metrics));
-
   // 获取最近7天的上传数量
   const sevenDaysAgo = new Date();
   sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
-  const recentUploads = await metrics.time('db.recent_uploads', async () => (
-    databaseService.countImages({ dateFrom: sevenDaysAgo }, metrics)
-  ));
-
-  // 获取备份状态
+  // 并行获取统计与备份状态，并复用主库查询结果作为健康信号（避免冗余 SELECT 1）
   const backupService = BackupService.getInstance();
-  const [backupStatus, isDatabaseHealthy] = await Promise.all([
+  const [stats, recentUploads, backupStatus, accessStats] = await Promise.all([
+    metrics.time('db.base_stats', async () => databaseService.getStats(metrics)),
+    metrics.time('db.recent_uploads', async () => (
+      databaseService.countImages({ dateFrom: sevenDaysAgo }, metrics)
+    )),
     metrics.time('backup.status', async () => backupService.getBackupStatus()),
-    metrics.time('backup.health', async () => backupService.checkDatabaseHealth())
+    metrics.time('db.access_stats', async () => getRealtimeStats(metrics))
   ]);
-
-  // 获取访问统计
-  const accessStats = await metrics.time('db.access_stats', async () => getRealtimeStats(metrics));
+  const isDatabaseHealthy = true;
 
   metrics.setMeta('mode', 'admin_home');
 

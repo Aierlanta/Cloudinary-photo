@@ -5,6 +5,7 @@
 import type { NextRequest } from 'next/server';
 import {
   validateAdminPassword,
+  timingSafePasswordEqual,
   extractAuthFromRequest,
   verifyAdminAuth,
   createAuthResponse,
@@ -84,6 +85,13 @@ describe('认证中间件测试', () => {
 
     it('应该拒绝错误的密码', () => {
       expect(validateAdminPassword('wrong-password')).toBe(false);
+    });
+
+    it('timingSafePasswordEqual 应支持不同长度与多字节字符常量时间比较', () => {
+      expect(timingSafePasswordEqual('abc', 'abc')).toBe(true);
+      expect(timingSafePasswordEqual('abc', 'abcdef')).toBe(false);
+      expect(timingSafePasswordEqual('密码-123', '密码-123')).toBe(true);
+      expect(timingSafePasswordEqual('密码-123', '密码-124')).toBe(false);
     });
 
     it('应该在密码未配置时抛出错误', () => {

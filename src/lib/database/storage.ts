@@ -5,6 +5,7 @@
 
 import { StorageProvider, StorageResult, MultiStorageConfig } from '../storage/base';
 import { prisma } from '../prisma';
+import { databaseService } from '../database';
 import { getCurrentNode } from '../swarm-node';
 
 // 写冲突重试配置（避免硬编码散落）
@@ -157,6 +158,9 @@ export class StorageDatabaseService {
     if (data.groupId) {
       await this.incrementGroupCountSafe(data.groupId);
     }
+
+    // 同步失效主数据库服务的分组、统计和随机候选池缓存，避免上传后前端看到旧计数
+    databaseService.invalidateGroupAndStatsCache();
 
     return {
       ...image,
@@ -370,19 +374,34 @@ export class StorageDatabaseService {
         where: { id: imageId }
       });
 
-      // 更新分组图片计数
+      // 更新分组图片计数（防负数漂移）
       if (image?.groupId) {
-        await tx.group.update({
-          where: { id: image.groupId },
-          data: {
-            imageCount: {
-              decrement: 1
+        if (typeof tx.group.updateMany === 'function') {
+          await tx.group.updateMany({
+            where: {
+              id: image.groupId,
+              imageCount: { gt: 0 }
+            },
+            data: {
+              imageCount: {
+                decrement: 1
+              }
             }
-          }
-        });
+          });
+        } else {
+          await tx.group.update({
+            where: { id: image.groupId },
+            data: {
+              imageCount: {
+                decrement: 1
+              }
+            }
+          });
+        }
       }
     });
 
+    databaseService.invalidateGroupAndStatsCache();
     console.log(`删除图片及存储记录: ${imageId}`);
   }
 

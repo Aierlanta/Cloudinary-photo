@@ -124,14 +124,18 @@ async function uploadImageMultiStorage(request: NextRequest): Promise<Response> 
       });
     }
 
+    let resolvedBackupProvider: StorageProvider | undefined;
     if (uploadResult.backupResult) {
-      // 确定备用提供商
+      // 仅查询一次存储配置；若故障转移导致主备相同则不重复记录为 backupProvider
       const config = await storageDatabaseService.getStorageConfig();
-      const backupProvider = config?.backupProvider || StorageProvider.TGSTATE;
-      storageResults.push({
-        provider: backupProvider,
-        result: uploadResult.backupResult
-      });
+      const candidateBackup = config?.backupProvider || StorageProvider.TGSTATE;
+      if (candidateBackup !== uploadResult.provider) {
+        resolvedBackupProvider = candidateBackup;
+        storageResults.push({
+          provider: candidateBackup,
+          result: uploadResult.backupResult
+        });
+      }
     }
 
     // 保存到数据库
@@ -146,8 +150,7 @@ async function uploadImageMultiStorage(request: NextRequest): Promise<Response> 
       groupId: uploadParams.groupId,
       tags: uploadParams.tags,
       primaryProvider: uploadResult.provider,
-      backupProvider: uploadResult.backupResult ?
-        (await storageDatabaseService.getStorageConfig())?.backupProvider : undefined,
+      backupProvider: resolvedBackupProvider,
       ownerNodeId: ownerNode.id,
       storageResults
     });
@@ -288,7 +291,7 @@ export const POST = withErrorHandler(
 
 export const GET = withErrorHandler(
   withSecurity({
-    rateLimit: 'api',
+    rateLimit: 'admin',
     allowedMethods: ['GET']
   })(withAdminAuth(getImagesMultiStorage))
 );

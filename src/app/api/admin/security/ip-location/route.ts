@@ -4,6 +4,7 @@
  * GET /api/admin/security/ip-location?ips=ip1,ip2,ip3 - 批量获取多个IP地理位置
  */
 
+import { isIP } from 'net';
 import { NextRequest, NextResponse } from 'next/server';
 import { withAdminAuth } from '@/lib/auth';
 import { withSecurity } from '@/lib/security';
@@ -24,9 +25,23 @@ export interface IPLocationInfo {
   message?: string;
 }
 
-// 内存缓存 IP 地理位置信息
+// 内存缓存 IP 地理位置信息（带上限 LRU 驱逐，防止内存泄漏）
 const locationCache = new Map<string, { data: IPLocationInfo; timestamp: number }>();
 const CACHE_TTL = 24 * 60 * 60 * 1000; // 24小时缓存
+const MAX_LOCATION_CACHE_ENTRIES = 2_000;
+const IP_LOCATION_FETCH_TIMEOUT_MS = 5_000;
+
+function setBoundedLocationCache(ip: string, data: IPLocationInfo): void {
+  if (locationCache.has(ip)) {
+    locationCache.delete(ip);
+  } else if (locationCache.size >= MAX_LOCATION_CACHE_ENTRIES) {
+    const oldestKey = locationCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      locationCache.delete(oldestKey);
+    }
+  }
+  locationCache.set(ip, { data, timestamp: Date.now() });
+}
 
 // 检查是否是私有/保留IP
 function isPrivateIP(ip: string): boolean {
@@ -47,30 +62,49 @@ function isPrivateIP(ip: string): boolean {
 
 // 查询单个IP地理位置
 async function queryIPLocation(ip: string): Promise<IPLocationInfo> {
-  // 检查缓存
-  const cached = locationCache.get(ip);
+  const normalizedIp = ip.trim();
+
+  // 检查缓存并刷新 LRU
+  const cached = locationCache.get(normalizedIp);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
+    locationCache.delete(normalizedIp);
+    locationCache.set(normalizedIp, cached);
     return cached.data;
+  }
+  if (cached) {
+    locationCache.delete(normalizedIp);
   }
 
   // 检查是否是私有IP
-  if (isPrivateIP(ip)) {
+  if (isPrivateIP(normalizedIp)) {
     const result: IPLocationInfo = {
-      ip,
+      ip: normalizedIp,
       status: 'private',
       message: 'Private/Reserved IP',
     };
-    locationCache.set(ip, { data: result, timestamp: Date.now() });
+    setBoundedLocationCache(normalizedIp, result);
     return result;
   }
+
+  // 校验合法 IPv4/IPv6 格式，防止路径注入与无效外发请求
+  if (isIP(normalizedIp) === 0) {
+    return {
+      ip: normalizedIp,
+      status: 'fail',
+      message: 'Invalid IP address',
+    };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), IP_LOCATION_FETCH_TIMEOUT_MS);
 
   try {
     // 使用 ip-api.com 免费服务
     // 注意：免费版本限制 45 requests/minute
     const response = await fetch(
-      `http://ip-api.com/json/${ip}?fields=status,message,country,countryCode,regionName,city,isp`,
-      { 
-        signal: AbortSignal.timeout(5000),
+      `http://ip-api.com/json/${encodeURIComponent(normalizedIp)}?fields=status,message,country,countryCode,regionName,city,isp`,
+      {
+        signal: controller.signal,
         headers: {
           'Accept': 'application/json',
         }
@@ -84,7 +118,7 @@ async function queryIPLocation(ip: string): Promise<IPLocationInfo> {
     const data = await response.json();
 
     const result: IPLocationInfo = {
-      ip,
+      ip: normalizedIp,
       status: data.status === 'success' ? 'success' : 'fail',
       message: data.message,
       country: data.country,
@@ -94,18 +128,20 @@ async function queryIPLocation(ip: string): Promise<IPLocationInfo> {
       isp: data.isp,
     };
 
-    // 缓存结果
-    locationCache.set(ip, { data: result, timestamp: Date.now() });
+    // 缓存结果（带 LRU 上限）
+    setBoundedLocationCache(normalizedIp, result);
 
     return result;
   } catch (error) {
-    console.error(`Failed to query IP location for ${ip}:`, error);
+    console.error(`Failed to query IP location for ${normalizedIp}:`, error);
     const result: IPLocationInfo = {
-      ip,
+      ip: normalizedIp,
       status: 'fail',
       message: error instanceof Error ? error.message : 'Query failed',
     };
     return result;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

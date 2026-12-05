@@ -5,7 +5,16 @@
 
 import { NextRequest } from 'next/server';
 import { AppError, ErrorType } from '@/types/errors';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
+
+/**
+ * 常量时间字符串比较（先做 SHA-256 归一化为固定 32 字节，避免长度侧信道）
+ */
+export function timingSafePasswordEqual(actual: string, expected: string): boolean {
+  const actualHash = createHash('sha256').update(actual, 'utf8').digest();
+  const expectedHash = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(actualHash, expectedHash);
+}
 
 /**
  * 验证管理员密码
@@ -21,7 +30,7 @@ export function validateAdminPassword(password: string): boolean {
     );
   }
 
-  return password === adminPassword;
+  return timingSafePasswordEqual(password, adminPassword);
 }
 
 /**

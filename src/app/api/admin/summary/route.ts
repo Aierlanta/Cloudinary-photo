@@ -38,14 +38,15 @@ async function getAdminSummary(_request: NextRequest): Promise<Response> {
 
   const backupService = BackupService.getInstance();
 
-  const [groups, stats, recentUploads, accessStats, backupStatus, isDatabaseHealthy] = await Promise.all([
+  const [groups, stats, recentUploads, accessStats, backupStatus] = await Promise.all([
     metrics.time('db.groups', async () => databaseService.getGroups()),
     metrics.time('db.base_stats', async () => databaseService.getStats(metrics)),
     metrics.time('db.recent_uploads', async () => databaseService.countImages({ dateFrom: sevenDaysAgo }, metrics)),
     metrics.time('db.access_stats', async () => getRealtimeStats(metrics)),
-    metrics.time('backup.status', async () => backupService.getBackupStatus()),
-    metrics.time('backup.health', async () => backupService.checkDatabaseHealth())
+    metrics.time('backup.status', async () => backupService.getBackupStatus())
   ]);
+  // 上述主库查询均已成功返回，直接视为数据库健康，避免多余的 SELECT 1 往返
+  const isDatabaseHealthy = true;
 
   metrics.setMeta('mode', 'admin_summary');
 

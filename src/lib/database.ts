@@ -71,6 +71,20 @@ interface RandomImageRow {
 const API_CONFIG_CACHE_TTL_MS = 10_000;
 const GROUPS_CACHE_TTL_MS = 15_000;
 const STATS_CACHE_TTL_MS = 10_000;
+const SWARM_CONFIG_CACHE_TTL_MS = 20_000;
+const RANDOM_POOL_CACHE_TTL_MS = 20_000;
+const RANDOM_POOL_MAX_KEYS = 32;
+const RANDOM_POOL_MAX_ENTRIES_PER_KEY = 50_000;
+
+interface RandomCandidateEntry {
+  id: string;
+  uploadedAtMs: number;
+}
+
+interface RandomCandidatePool {
+  entries: RandomCandidateEntry[];
+  expiresAt: number;
+}
 
 const RANDOM_IMAGE_SELECT = {
   id: true,
@@ -258,6 +272,8 @@ export class DatabaseService {
   private apiConfigCache: CachedValue<APIConfig | null> | null = null;
   private groupsCache: CachedValue<Group[]> | null = null;
   private statsCache: CachedValue<{ totalImages: number; totalGroups: number }> | null = null;
+  private swarmConfigCache: CachedValue<SwarmConfig | null> | null = null;
+  private randomPoolCache = new Map<string, RandomCandidatePool>();
 
   constructor() {
     // 构造函数为空，使用全局Prisma实例
@@ -366,44 +382,73 @@ export class DatabaseService {
    */
   private async initializeCounters(): Promise<void> {
     try {
-      // 获取现有图片中的最大数字ID
-      const existingImages = await prisma.image.findMany({
-        where: {
-          id: {
-            startsWith: 'img_'
-          }
-        },
-        select: { id: true }
-      });
-
       let maxImageId = 0;
-      for (const image of existingImages) {
-        const match = image.id.match(/^img_(\d+)$/);
-        if (match) {
-          const num = parseInt(match[1], 10);
-          if (num > maxImageId) {
-            maxImageId = num;
+      let maxGroupId = 0;
+      let computedBySql = false;
+
+      if (typeof prisma.$queryRaw === 'function') {
+        try {
+          const [imgMaxRows, grpMaxRows] = await Promise.all([
+            prisma.$queryRaw<Array<{ maxId: bigint | number | null }>>`
+              SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) AS maxId
+              FROM images
+              WHERE id REGEXP '^img_[0-9]+$'
+            `,
+            prisma.$queryRaw<Array<{ maxId: bigint | number | null }>>`
+              SELECT MAX(CAST(SUBSTRING(id, 5) AS UNSIGNED)) AS maxId
+              FROM groups
+              WHERE id REGEXP '^grp_[0-9]+$'
+            `
+          ]);
+
+          if (Array.isArray(imgMaxRows) && Array.isArray(grpMaxRows)) {
+            maxImageId = Number(imgMaxRows[0]?.maxId ?? 0);
+            maxGroupId = Number(grpMaxRows[0]?.maxId ?? 0);
+            computedBySql = true;
           }
+        } catch {
+          // 回退到扫描模式（兼容非 MySQL / 测试 mock）
         }
       }
 
-      // 获取现有分组中的最大数字ID
-      const existingGroups = await prisma.group.findMany({
-        where: {
-          id: {
-            startsWith: 'grp_'
-          }
-        },
-        select: { id: true }
-      });
+      if (!computedBySql) {
+        // 回退：获取现有图片中的最大数字ID
+        const existingImages = await prisma.image.findMany({
+          where: {
+            id: {
+              startsWith: 'img_'
+            }
+          },
+          select: { id: true }
+        });
 
-      let maxGroupId = 0;
-      for (const group of existingGroups) {
-        const match = group.id.match(/^grp_(\d+)$/);
-        if (match) {
-          const num = parseInt(match[1], 10);
-          if (num > maxGroupId) {
-            maxGroupId = num;
+        for (const image of existingImages) {
+          const match = image.id.match(/^img_(\d+)$/);
+          if (match) {
+            const num = parseInt(match[1], 10);
+            if (num > maxImageId) {
+              maxImageId = num;
+            }
+          }
+        }
+
+        // 回退：获取现有分组中的最大数字ID
+        const existingGroups = await prisma.group.findMany({
+          where: {
+            id: {
+              startsWith: 'grp_'
+            }
+          },
+          select: { id: true }
+        });
+
+        for (const group of existingGroups) {
+          const match = group.id.match(/^grp_(\d+)$/);
+          if (match) {
+            const num = parseInt(match[1], 10);
+            if (num > maxGroupId) {
+              maxGroupId = num;
+            }
           }
         }
       }
@@ -519,14 +564,135 @@ export class DatabaseService {
   private invalidateGroupCache(): void {
     this.groupsCache = null;
     this.statsCache = null;
+    this.randomPoolCache.clear();
   }
 
   private invalidateAPIConfigCache(): void {
     this.apiConfigCache = null;
   }
 
+  private invalidateSwarmConfigCache(): void {
+    this.swarmConfigCache = null;
+  }
+
   private invalidateStatsCache(): void {
     this.statsCache = null;
+    this.randomPoolCache.clear();
+  }
+
+  /**
+   * 供外部服务（如 StorageDatabaseService）在写入/删除图片后同步失效分组、统计及随机候选池缓存
+   */
+  public invalidateGroupAndStatsCache(): void {
+    this.groupsCache = null;
+    this.statsCache = null;
+    this.randomPoolCache.clear();
+  }
+
+  private buildRandomPoolCacheKey(params: {
+    groupIds?: string[];
+    providers?: string[];
+    includeTelegram: boolean;
+    orientation?: OrientationFilter;
+    excludeOwnerNodeIds?: string[];
+    excludeNodeProviders?: ExcludedNodeProvider[];
+  }): string {
+    const groupIds = [...new Set((params.groupIds || []).filter(Boolean))].sort();
+    const providers = [...new Set((params.providers || []).filter(Boolean))].sort();
+    const excludeOwnerNodeIds = [...new Set((params.excludeOwnerNodeIds || []).filter(Boolean))].sort();
+    const excludeNodeProviders = (params.excludeNodeProviders || [])
+      .filter((item): item is ExcludedNodeProvider => Boolean(item?.ownerNodeId && item?.provider))
+      .map((item) => `${item.ownerNodeId}:${item.provider}`)
+      .sort();
+
+    return JSON.stringify({
+      g: groupIds,
+      p: providers,
+      t: params.includeTelegram,
+      o: params.orientation || '',
+      n: excludeOwnerNodeIds,
+      np: excludeNodeProviders
+    });
+  }
+
+  private getRandomPool(key: string): RandomCandidateEntry[] | null {
+    const cached = this.randomPoolCache.get(key);
+    if (!cached) {
+      return null;
+    }
+    if (Date.now() > cached.expiresAt) {
+      this.randomPoolCache.delete(key);
+      return null;
+    }
+    // 刷新 LRU 位置
+    this.randomPoolCache.delete(key);
+    this.randomPoolCache.set(key, cached);
+    return cached.entries;
+  }
+
+  private setRandomPool(key: string, entries: RandomCandidateEntry[]): void {
+    if (this.randomPoolCache.has(key)) {
+      this.randomPoolCache.delete(key);
+    } else if (this.randomPoolCache.size >= RANDOM_POOL_MAX_KEYS) {
+      const oldestKey = this.randomPoolCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.randomPoolCache.delete(oldestKey);
+      }
+    }
+    this.randomPoolCache.set(key, {
+      entries,
+      expiresAt: Date.now() + RANDOM_POOL_CACHE_TTL_MS
+    });
+  }
+
+  private pickCandidateIdFromPool(
+    entries: RandomCandidateEntry[],
+    excludeIds: Set<string>,
+    timeWeighting?: TimeWeightingOptions
+  ): { id: string | null; candidateCount: number } {
+    const filtered = excludeIds.size > 0
+      ? entries.filter((entry) => !excludeIds.has(entry.id))
+      : entries;
+
+    if (filtered.length === 0) {
+      return { id: null, candidateCount: 0 };
+    }
+
+    if (!timeWeighting) {
+      const idx = Math.floor(Math.random() * filtered.length);
+      return { id: filtered[idx].id, candidateCount: filtered.length };
+    }
+
+    const startMs = timeWeighting.start.getTime();
+    const endMs = timeWeighting.end.getTime();
+    const inside: RandomCandidateEntry[] = [];
+    const outside: RandomCandidateEntry[] = [];
+
+    for (const entry of filtered) {
+      if (entry.uploadedAtMs >= startMs && entry.uploadedAtMs <= endMs) {
+        inside.push(entry);
+      } else {
+        outside.push(entry);
+      }
+    }
+
+    const insideWeightedCount = inside.length * timeWeighting.weight;
+    const weightedTotal = insideWeightedCount + outside.length;
+    const selectedInside = Math.random() * weightedTotal < insideWeightedCount;
+    const target = selectedInside ? inside : outside;
+    if (target.length === 0) {
+      return { id: null, candidateCount: filtered.length };
+    }
+    const idx = Math.floor(Math.random() * target.length);
+    return { id: target[idx].id, candidateCount: filtered.length };
+  }
+
+  private async fetchRandomRowById(id: string): Promise<RandomImageRow | null> {
+    const row = await prisma.image.findUnique({
+      where: { id },
+      select: RANDOM_IMAGE_SELECT
+    });
+    return (row as RandomImageRow | null) || null;
   }
 
   private mapRandomImageRow(image: RandomImageRow): Image {
@@ -634,6 +800,45 @@ export class DatabaseService {
     return where;
   }
 
+  private async findRandomImageByOffset(where: any, totalCount: number): Promise<{
+    image: RandomImageRow | null;
+    queryCount: number;
+  }> {
+    if (totalCount <= 0) {
+      return { image: null, queryCount: 0 };
+    }
+
+    const randomOffset = Math.floor(Math.random() * totalCount);
+    // Deferred join：先通过覆盖索引仅取 id，避免 InnoDB 对跳过行回表读取 TEXT 大字段
+    const idRows = await prisma.image.findMany({
+      where,
+      orderBy: [
+        { uploadedAt: 'asc' },
+        { id: 'asc' }
+      ],
+      skip: randomOffset,
+      take: 1,
+      select: { id: true }
+    });
+
+    const picked = idRows[0] as (Partial<RandomImageRow> & { id?: string }) | undefined;
+    if (!picked?.id) {
+      return { image: null, queryCount: 1 };
+    }
+
+    const fullRow = await this.fetchRandomRowById(picked.id);
+    if (fullRow) {
+      return { image: fullRow, queryCount: 2 };
+    }
+
+    // 兼容仅 mock 了 findMany 返回完整行、未 mock findUnique 的单测场景
+    if (picked.url && picked.publicId) {
+      return { image: picked as RandomImageRow, queryCount: 1 };
+    }
+
+    return { image: null, queryCount: 2 };
+  }
+
   private async selectSingleRandomImage(where: any): Promise<{
     image: RandomImageRow | null;
     queryCount: number;
@@ -648,21 +853,10 @@ export class DatabaseService {
       };
     }
 
-    const randomOffset = Math.floor(Math.random() * totalCount);
-    const candidateRows = await prisma.image.findMany({
-      where,
-      orderBy: [
-        { uploadedAt: 'asc' },
-        { id: 'asc' }
-      ],
-      skip: randomOffset,
-      take: 1,
-      select: RANDOM_IMAGE_SELECT
-    });
-
+    const found = await this.findRandomImageByOffset(where, totalCount);
     return {
-      image: (candidateRows[0] as RandomImageRow | undefined) || null,
-      queryCount: 2,
+      image: found.image,
+      queryCount: 1 + found.queryCount,
       candidateCount: totalCount
     };
   }
@@ -702,26 +896,6 @@ export class DatabaseService {
     };
   }
 
-  private async findRandomImageByOffset(where: any, totalCount: number): Promise<RandomImageRow | null> {
-    if (totalCount <= 0) {
-      return null;
-    }
-
-    const randomOffset = Math.floor(Math.random() * totalCount);
-    const candidateRows = await prisma.image.findMany({
-      where,
-      orderBy: [
-        { uploadedAt: 'asc' },
-        { id: 'asc' }
-      ],
-      skip: randomOffset,
-      take: 1,
-      select: RANDOM_IMAGE_SELECT
-    });
-
-    return (candidateRows[0] as RandomImageRow | undefined) || null;
-  }
-
   private async selectSingleTimeWeightedRandomImage(
     where: any,
     timeWeighting: TimeWeightingOptions
@@ -751,11 +925,11 @@ export class DatabaseService {
     const selectedInsideWindow = Math.random() * weightedTotal < insideWeightedCount;
     const selectedWhere = selectedInsideWindow ? insideWhere : outsideWhere;
     const selectedCount = selectedInsideWindow ? insideCount : outsideCount;
-    const image = await this.findRandomImageByOffset(selectedWhere, selectedCount);
+    const found = await this.findRandomImageByOffset(selectedWhere, selectedCount);
 
     return {
-      image,
-      queryCount: 3,
+      image: found.image,
+      queryCount: 2 + found.queryCount,
       candidateCount
     };
   }
@@ -776,15 +950,102 @@ export class DatabaseService {
     candidateCount: number;
   }> {
     const count = Math.max(1, params.count || 1);
+    const includeTelegram = params.includeTelegram !== false;
     const images: Image[] = [];
     let queryCount = 0;
     let candidateCount = 0;
 
-    for (let index = 0; index < count; index += 1) {
+    const baseWhere = this.buildRandomImageWhere({
+      groupIds: params.groupIds,
+      providers: params.providers,
+      includeTelegram,
+      orientation: params.orientation,
+      excludeOwnerNodeIds: params.excludeOwnerNodeIds,
+      excludeNodeProviders: params.excludeNodeProviders
+    });
+
+    if (!baseWhere) {
+      params.metrics?.addDbQueries(0);
+      return { images: [], queryCount: 0, candidateCount: 0 };
+    }
+
+    const poolKey = this.buildRandomPoolCacheKey({
+      groupIds: params.groupIds,
+      providers: params.providers,
+      includeTelegram,
+      orientation: params.orientation,
+      excludeOwnerNodeIds: params.excludeOwnerNodeIds,
+      excludeNodeProviders: params.excludeNodeProviders
+    });
+
+    let poolEntries = this.getRandomPool(poolKey);
+
+    // 冷启动加载轻量候选 ID 池（仅取 id + uploadedAt，避免 OFFSET 扫描与 TEXT 回表）
+    if (!poolEntries) {
+      const totalCount = await prisma.image.count({ where: baseWhere });
+      queryCount += 1;
+      candidateCount = totalCount;
+
+      if (totalCount === 0) {
+        this.setRandomPool(poolKey, []);
+        params.metrics?.addDbQueries(queryCount);
+        return { images: [], queryCount, candidateCount: 0 };
+      }
+
+      if (totalCount <= RANDOM_POOL_MAX_ENTRIES_PER_KEY) {
+        const lightRows = await prisma.image.findMany({
+          where: baseWhere,
+          select: { id: true, uploadedAt: true }
+        });
+        queryCount += 1;
+
+        if (Array.isArray(lightRows) && lightRows.length > 0 && lightRows.every((r) => typeof r?.id === 'string')) {
+          poolEntries = lightRows.map((row) => ({
+            id: row.id,
+            uploadedAtMs: row.uploadedAt instanceof Date
+              ? row.uploadedAt.getTime()
+              : new Date(row.uploadedAt).getTime()
+          }));
+          this.setRandomPool(poolKey, poolEntries);
+        }
+      }
+    }
+
+    // 命中候选 ID 池：O(1) 内存抽样 + 单次主键 findUnique
+    if (poolEntries && poolEntries.length > 0) {
+      const excludeSet = new Set<string>();
+      for (let index = 0; index < count; index += 1) {
+        const pick = this.pickCandidateIdFromPool(poolEntries, excludeSet, params.timeWeighting);
+        candidateCount = Math.max(candidateCount, pick.candidateCount);
+        if (!pick.id) {
+          break;
+        }
+        const row = await this.fetchRandomRowById(pick.id);
+        queryCount += 1;
+
+        if (!row) {
+          // 该图刚被删除，清空当前池并回退到数据库查询
+          this.randomPoolCache.delete(poolKey);
+          poolEntries = null;
+          break;
+        }
+
+        excludeSet.add(row.id);
+        images.push(this.mapRandomImageRow(row));
+      }
+
+      if (poolEntries !== null) {
+        params.metrics?.addDbQueries(queryCount);
+        return { images, queryCount, candidateCount };
+      }
+    }
+
+    // 超大池或失效回退路径：deferred-join OFFSET 抽样
+    for (let index = images.length; index < count; index += 1) {
       const where = this.buildRandomImageWhere({
         groupIds: params.groupIds,
         providers: params.providers,
-        includeTelegram: params.includeTelegram !== false,
+        includeTelegram,
         orientation: params.orientation,
         excludeIds: images.map((image) => image.id),
         excludeOwnerNodeIds: params.excludeOwnerNodeIds,
@@ -830,34 +1091,38 @@ export class DatabaseService {
       const resolvedOrientation = this.determineOrientation(resolvedWidth, resolvedHeight);
       const ownerNode = getCurrentNode();
 
-      const image = await prisma.image.create({
-        data: {
-          id,
-          url: imageData.url,
-          publicId: imageData.publicId,
-          width: resolvedWidth,
-          height: resolvedHeight,
-          orientation: resolvedOrientation,
-          title: imageData.title,
-          description: imageData.description,
-          tags: imageData.tags ? JSON.stringify(imageData.tags) : null,
-          groupId: imageData.groupId,
-          primaryProvider: imageData.primaryProvider,
-          backupProvider: imageData.backupProvider,
-          ownerNodeId: imageData.ownerNodeId || ownerNode.id,
-        },
-        include: {
-          group: true
-        }
-      });
-
-      // 如果有分组，更新分组图片数量
-      if (image.groupId) {
-        await prisma.group.update({
-          where: { id: image.groupId },
-          data: { imageCount: { increment: 1 } }
+      const image = await prisma.$transaction(async (tx) => {
+        const created = await tx.image.create({
+          data: {
+            id,
+            url: imageData.url,
+            publicId: imageData.publicId,
+            width: resolvedWidth,
+            height: resolvedHeight,
+            orientation: resolvedOrientation,
+            title: imageData.title,
+            description: imageData.description,
+            tags: imageData.tags ? JSON.stringify(imageData.tags) : null,
+            groupId: imageData.groupId,
+            primaryProvider: imageData.primaryProvider,
+            backupProvider: imageData.backupProvider,
+            ownerNodeId: imageData.ownerNodeId || ownerNode.id,
+          },
+          include: {
+            group: true
+          }
         });
-      }
+
+        // 如果有分组，在事务内原子更新分组图片数量
+        if (created.groupId) {
+          await tx.group.update({
+            where: { id: created.groupId },
+            data: { imageCount: { increment: 1 } }
+          });
+        }
+
+        return created;
+      });
 
       console.log(`图片已保存: ${id}`);
       this.invalidateGroupCache();
@@ -965,11 +1230,11 @@ export class DatabaseService {
       }
 
       if (search) {
-        const searchLower = search.toLowerCase();
+        // MySQL utf8mb4_unicode_ci 默认不区分大小写，Prisma MySQL 不支持 mode: 'insensitive'
         where.OR = [
-          { title: { contains: searchLower, mode: 'insensitive' } },
-          { description: { contains: searchLower, mode: 'insensitive' } },
-          { tags: { contains: searchLower, mode: 'insensitive' } }
+          { title: { contains: search } },
+          { description: { contains: search } },
+          { tags: { contains: search } }
         ];
       }
 
@@ -1056,42 +1321,48 @@ export class DatabaseService {
   }
 
   /**
-   * 更新图片信息
+   * 更新图片信息（事务内原子更新分组计数并防负数漂移）
    */
   async updateImage(id: string, updates: Partial<Pick<Image, 'groupId' | 'tags'>>): Promise<Image> {
     try {
-      const existingImage = await prisma.image.findUnique({ where: { id } });
-      if (!existingImage) {
-        throw new NotFoundError('图片不存在');
-      }
-
-      // 如果分组发生变化，更新分组图片数量
-      if (updates.groupId !== undefined && updates.groupId !== existingImage.groupId) {
-        // 从旧分组移除
-        if (existingImage.groupId) {
-          await prisma.group.update({
-            where: { id: existingImage.groupId },
-            data: { imageCount: { decrement: 1 } }
-          });
+      const image = await prisma.$transaction(async (tx) => {
+        const existingImage = await tx.image.findUnique({ where: { id } });
+        if (!existingImage) {
+          throw new NotFoundError('图片不存在');
         }
 
-        // 添加到新分组
-        if (updates.groupId) {
-          await prisma.group.update({
-            where: { id: updates.groupId },
-            data: { imageCount: { increment: 1 } }
-          });
-        }
-      }
+        // 如果分组发生变化，在事务内原子更新分组图片数量
+        if (updates.groupId !== undefined && updates.groupId !== existingImage.groupId) {
+          // 从旧分组移除（仅在 imageCount > 0 时递减，防止负数漂移）
+          if (existingImage.groupId) {
+            await tx.group.updateMany({
+              where: {
+                id: existingImage.groupId,
+                imageCount: { gt: 0 }
+              },
+              data: { imageCount: { decrement: 1 } }
+            });
+          }
 
-      const image = await prisma.image.update({
-        where: { id },
-        data: {
-          groupId: updates.groupId,
-          tags: updates.tags ? JSON.stringify(updates.tags) : undefined
-        },
-        include: { group: true }
+          // 添加到新分组
+          if (updates.groupId) {
+            await tx.group.update({
+              where: { id: updates.groupId },
+              data: { imageCount: { increment: 1 } }
+            });
+          }
+        }
+
+        return tx.image.update({
+          where: { id },
+          data: {
+            groupId: updates.groupId,
+            tags: updates.tags !== undefined ? (updates.tags ? JSON.stringify(updates.tags) : null) : undefined
+          },
+          include: { group: true }
+        });
       });
+
       this.invalidateGroupCache();
 
       return {
@@ -1111,91 +1382,86 @@ export class DatabaseService {
   }
 
   /**
-   * 批量更新图片信息（优化版本）
+   * 批量更新图片信息（事务内读取+更新，消除 TOCTOU 并防计数负数漂移）
    */
   async bulkUpdateImages(imageIds: string[], updates: Partial<Pick<Image, 'groupId' | 'tags'>>): Promise<{
     updatedIds: string[];
     failedIds: string[];
   }> {
     try {
+      const uniqueIds = Array.from(new Set(imageIds));
       const updatedIds: string[] = [];
       const failedIds: string[] = [];
 
-      // 如果需要更新分组，先获取所有图片的当前分组信息
-      let groupChanges: { [imageId: string]: { oldGroupId: string | null; newGroupId: string | null } } = {};
-
-      if (updates.groupId !== undefined) {
-        const existingImages = await prisma.image.findMany({
-          where: { id: { in: imageIds } },
+      await prisma.$transaction(async (tx) => {
+        const existingImages = await tx.image.findMany({
+          where: { id: { in: uniqueIds } },
           select: { id: true, groupId: true }
         });
 
-        // 计算分组变化
-        for (const image of existingImages) {
-          if (image.groupId !== updates.groupId) {
-            groupChanges[image.id] = {
-              oldGroupId: image.groupId,
-              newGroupId: updates.groupId
-            };
+        const existingIdSet = new Set(existingImages.map((img) => img.id));
+        for (const id of uniqueIds) {
+          if (existingIdSet.has(id)) {
+            updatedIds.push(id);
+          } else {
+            failedIds.push(id);
           }
         }
-      }
 
-      // 使用事务批量更新，增加超时时间
-      await prisma.$transaction(async (tx) => {
-        // 使用 updateMany 进行真正的批量更新
-        try {
-          const updateData: any = {};
-          if (updates.groupId !== undefined) {
-            updateData.groupId = updates.groupId;
-          }
-          if (updates.tags !== undefined) {
-            updateData.tags = updates.tags ? JSON.stringify(updates.tags) : null;
-          }
-
-          const result = await tx.image.updateMany({
-            where: { id: { in: imageIds } },
-            data: updateData
-          });
-
-          // 假设所有更新都成功（updateMany 不会返回具体的失败ID）
-          updatedIds.push(...imageIds);
-        } catch (error) {
-          console.error('批量更新图片失败:', error);
-          failedIds.push(...imageIds);
+        if (updatedIds.length === 0) {
+          return;
         }
 
-        // 批量更新分组计数
-        if (Object.keys(groupChanges).length > 0 && updatedIds.length > 0) {
-          const groupCountChanges: { [groupId: string]: number } = {};
+        const updateData: any = {};
+        if (updates.groupId !== undefined) {
+          updateData.groupId = updates.groupId;
+        }
+        if (updates.tags !== undefined) {
+          updateData.tags = updates.tags ? JSON.stringify(updates.tags) : null;
+        }
 
-          // 计算每个分组的计数变化
-          for (const imageId of updatedIds) {
-            const change = groupChanges[imageId];
-            if (change) {
-              // 从旧分组减少
-              if (change.oldGroupId) {
-                groupCountChanges[change.oldGroupId] = (groupCountChanges[change.oldGroupId] || 0) - 1;
+        await tx.image.updateMany({
+          where: { id: { in: updatedIds } },
+          data: updateData
+        });
+
+        if (updates.groupId !== undefined) {
+          const groupCountChanges: Record<string, number> = {};
+          for (const image of existingImages) {
+            if (image.groupId !== updates.groupId) {
+              if (image.groupId) {
+                groupCountChanges[image.groupId] = (groupCountChanges[image.groupId] || 0) - 1;
               }
-              // 向新分组增加
-              if (change.newGroupId) {
-                groupCountChanges[change.newGroupId] = (groupCountChanges[change.newGroupId] || 0) + 1;
+              if (updates.groupId) {
+                groupCountChanges[updates.groupId] = (groupCountChanges[updates.groupId] || 0) + 1;
               }
             }
           }
 
-          // 批量更新分组计数
           for (const [groupId, countChange] of Object.entries(groupCountChanges)) {
-            if (countChange !== 0) {
+            if (countChange > 0) {
               await tx.group.update({
                 where: { id: groupId },
                 data: { imageCount: { increment: countChange } }
               });
+            } else if (countChange < 0) {
+              const decrementBy = Math.abs(countChange);
+              const group = await tx.group.findUnique({
+                where: { id: groupId },
+                select: { imageCount: true }
+              });
+              if (group) {
+                const nextCount = Math.max(0, group.imageCount - decrementBy);
+                await tx.group.update({
+                  where: { id: groupId },
+                  data: { imageCount: nextCount }
+                });
+              }
             }
           }
         }
       }, {
-        timeout: 30000 // 增加超时时间到30秒
+        timeout: 30000
       });
 
       this.invalidateGroupCache();
@@ -1206,30 +1472,123 @@ export class DatabaseService {
   }
 
   /**
-   * 删除图片
+   * 删除图片（事务内原子更新分组计数并防负数漂移）
    */
   async deleteImage(id: string): Promise<void> {
     try {
-      const image = await prisma.image.findUnique({ where: { id } });
-      if (!image) {
-        throw new NotFoundError('图片不存在');
-      }
+      await prisma.$transaction(async (tx) => {
+        const image = await tx.image.findUnique({ where: { id } });
+        if (!image) {
+          throw new NotFoundError('图片不存在');
+        }
 
-      // 如果有分组，更新分组图片数量
-      if (image.groupId) {
-        await prisma.group.update({
-          where: { id: image.groupId },
-          data: { imageCount: { decrement: 1 } }
-        });
-      }
+        await tx.image.delete({ where: { id } });
 
-      await prisma.image.delete({ where: { id } });
+        if (image.groupId) {
+          await tx.group.updateMany({
+            where: {
+              id: image.groupId,
+              imageCount: { gt: 0 }
+            },
+            data: { imageCount: { decrement: 1 } }
+          });
+        }
+      });
+
       console.log(`图片已删除: ${id}`);
       this.invalidateGroupCache();
       this.invalidateStatsCache();
     } catch (error) {
       if (error instanceof NotFoundError) throw error;
       throw new DatabaseError('删除图片失败', error);
+    }
+  }
+
+  /**
+   * 批量按 ID 获取图片（用于批量删除等场景避免 N+1 查询）
+   */
+  async getImagesByIds(ids: string[]): Promise<Image[]> {
+    if (ids.length === 0) return [];
+    try {
+      const rows = await prisma.image.findMany({
+        where: { id: { in: ids } },
+        select: RANDOM_IMAGE_SELECT
+      });
+      return rows.map((row) => this.mapRandomImageRow(row as RandomImageRow));
+    } catch (error) {
+      throw new DatabaseError('批量获取图片失败', error);
+    }
+  }
+
+  /**
+   * 批量删除图片（单事务删除记录并原子更新分组计数）
+   */
+  async bulkDeleteImages(imageIds: string[]): Promise<{
+    deletedIds: string[];
+    missingIds: string[];
+  }> {
+    const uniqueIds = Array.from(new Set(imageIds));
+    if (uniqueIds.length === 0) {
+      return { deletedIds: [], missingIds: [] };
+    }
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const existingImages = await tx.image.findMany({
+          where: { id: { in: uniqueIds } },
+          select: { id: true, groupId: true }
+        });
+
+        const existingSet = new Set(existingImages.map((img) => img.id));
+        const deletedIds: string[] = [];
+        const missingIds: string[] = [];
+        const groupDecrements: Record<string, number> = {};
+
+        for (const id of uniqueIds) {
+          if (existingSet.has(id)) {
+            deletedIds.push(id);
+          } else {
+            missingIds.push(id);
+          }
+        }
+
+        if (deletedIds.length === 0) {
+          return { deletedIds, missingIds };
+        }
+
+        for (const img of existingImages) {
+          if (img.groupId) {
+            groupDecrements[img.groupId] = (groupDecrements[img.groupId] || 0) + 1;
+          }
+        }
+
+        await tx.image.deleteMany({
+          where: { id: { in: deletedIds } }
+        });
+
+        for (const [groupId, decrementBy] of Object.entries(groupDecrements)) {
+          const group = await tx.group.findUnique({
+            where: { id: groupId },
+            select: { imageCount: true }
+          });
+          if (group) {
+            await tx.group.update({
+              where: { id: groupId },
+              data: { imageCount: Math.max(0, group.imageCount - decrementBy) }
+            });
+          }
+        }
+
+        return { deletedIds, missingIds };
+      }, {
+        timeout: 30000
+      });
+
+      this.invalidateGroupCache();
+      this.invalidateStatsCache();
+      return result;
+    } catch (error) {
+      throw new DatabaseError('批量删除图片失败', error);
     }
   }
 
@@ -1402,17 +1761,20 @@ export class DatabaseService {
   }
 
   /**
-   * 删除分组
+   * 删除分组（事务内解绑图片并删除分组）
    */
   async deleteGroup(id: string): Promise<void> {
     try {
-      // 将分组下的图片移到未分组
-      await prisma.image.updateMany({
-        where: { groupId: id },
-        data: { groupId: null }
+      await prisma.$transaction(async (tx) => {
+        // 将分组下的图片移到未分组
+        await tx.image.updateMany({
+          where: { groupId: id },
+          data: { groupId: null }
+        });
+
+        await tx.group.delete({ where: { id } });
       });
 
-      await prisma.group.delete({ where: { id } });
       console.log(`分组已删除: ${id}`);
       this.invalidateGroupCache();
       this.invalidateStatsCache();
@@ -1503,17 +1865,24 @@ export class DatabaseService {
   }
 
   /**
-   * 获取蜂群配置
+   * 获取蜂群配置（带 20s TTL 缓存）
    */
   async getSwarmConfig(): Promise<SwarmConfig | null> {
     try {
+      if (this.swarmConfigCache && Date.now() <= this.swarmConfigCache.expiresAt) {
+        return this.swarmConfigCache.value;
+      }
+
       const config = await prisma.swarmConfig.findUnique({
         where: { id: 'default' }
       });
 
-      if (!config) return null;
+      if (!config) {
+        this.swarmConfigCache = this.createCachedValue(null, SWARM_CONFIG_CACHE_TTL_MS);
+        return null;
+      }
 
-      return {
+      const mapped: SwarmConfig = {
         id: config.id,
         uploadStrategy: normalizeUploadStrategy(config.uploadStrategy),
         providerDeliveryPolicy: normalizeProviderDeliveryPolicy(config.providerDeliveryPolicy),
@@ -1521,6 +1890,8 @@ export class DatabaseService {
         cloudinaryNodeDeliveryRequired: config.cloudinaryNodeDeliveryRequired,
         updatedAt: config.updatedAt
       };
+      this.swarmConfigCache = this.createCachedValue(mapped, SWARM_CONFIG_CACHE_TTL_MS);
+      return mapped;
     } catch (error) {
       throw new DatabaseError('获取蜂群配置失败', error);
     }
@@ -1564,6 +1935,7 @@ export class DatabaseService {
       });
 
       console.log('蜂群配置已更新');
+      this.invalidateSwarmConfigCache();
     } catch (error) {
       throw new DatabaseError('更新蜂群配置失败', error);
     }

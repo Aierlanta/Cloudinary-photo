@@ -21,6 +21,18 @@ try {
   // 静默回退：如果 undici 不可用或运行环境不支持，不影响其他功能
 }
 
+function safeParseUrl(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return new URL(raw.trim());
+  } catch {
+    return null;
+  }
+}
+
+const parsedTgStateBaseUrl = safeParseUrl(process.env.TGSTATE_BASE_URL);
+const parsedTgStateProxyUrl = safeParseUrl(process.env.TGSTATE_PROXY_URL);
+
 const nextConfig = {
   images: {
     remotePatterns: [
@@ -44,17 +56,17 @@ const nextConfig = {
         pathname: '/**',
       },
       // 动态添加 tgState 域名
-      ...(process.env.TGSTATE_BASE_URL ? [{
-        protocol: 'https',
-        hostname: new URL(process.env.TGSTATE_BASE_URL).hostname,
-        port: '',
+      ...(parsedTgStateBaseUrl ? [{
+        protocol: parsedTgStateBaseUrl.protocol.replace(':', '') || 'https',
+        hostname: parsedTgStateBaseUrl.hostname,
+        port: parsedTgStateBaseUrl.port || '',
         pathname: '/**',
       }] : []),
       // 如果配置了 tgState 代理域名，也允许
-      ...(process.env.TGSTATE_PROXY_URL ? [{
-        protocol: new URL(process.env.TGSTATE_PROXY_URL).protocol.replace(':', ''),
-        hostname: new URL(process.env.TGSTATE_PROXY_URL).hostname,
-        port: new URL(process.env.TGSTATE_PROXY_URL).port || '',
+      ...(parsedTgStateProxyUrl ? [{
+        protocol: parsedTgStateProxyUrl.protocol.replace(':', ''),
+        hostname: parsedTgStateProxyUrl.hostname,
+        port: parsedTgStateProxyUrl.port || '',
         pathname: '/**',
       }] : []),
     ],
@@ -71,7 +83,7 @@ const nextConfig = {
   },
   env: {
     // 将 tgState 域名暴露给客户端
-    NEXT_PUBLIC_TGSTATE_DOMAIN: process.env.TGSTATE_BASE_URL ? new URL(process.env.TGSTATE_BASE_URL).hostname : '',
+    NEXT_PUBLIC_TGSTATE_DOMAIN: parsedTgStateBaseUrl ? parsedTgStateBaseUrl.hostname : '',
   },
   experimental: {
     serverComponentsExternalPackages: ['@prisma/client'],

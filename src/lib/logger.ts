@@ -102,9 +102,13 @@ export class Logger {
    * 记录API响应
    */
   apiResponse(method: string, path: string, status: number, duration: number, context?: Record<string, any>): void {
-    // 302 是正常的重定向行为（如 Telegram 直连图床），使用 INFO 级别
-    // 其他 3xx 状态码保持 WARN 级别，4xx+ 使用 ERROR 级别
-    const level = status >= 400 ? LogLevel.ERROR : (status >= 300 && status !== 302) ? LogLevel.WARN : LogLevel.INFO
+    // 302 是正常的重定向行为（如 Telegram 直连图床），使用 INFO 级别；
+    // 4xx 为客户端常规响应（如 400/404/429），使用 WARN；仅 5xx 使用 ERROR。
+    const level = status >= 500
+      ? LogLevel.ERROR
+      : (status >= 400 || (status >= 300 && status !== 302))
+        ? LogLevel.WARN
+        : LogLevel.INFO
     this.log(level, `API ${method} ${path} - ${status} (${duration}ms)`, {
       type: 'api_response',
       method,
@@ -224,11 +228,12 @@ export class Logger {
   private async logToDatabase(entry: LogEntry): Promise<void> {
     try {
       const logType = entry.context?.type;
-      // 热路径的常规请求/响应日志只保留控制台，不再默认写数据库，
-      // 避免公开接口把 system_logs 放大成新的性能瓶颈。
+      const responseStatus = typeof entry.context?.status === 'number' ? entry.context.status : undefined;
+      // 热路径的常规请求/响应日志以及常规 4xx api_response 只保留控制台，不再默认写数据库，
+      // 避免公开接口或 404/429 突发流量把 system_logs 放大成新的性能瓶颈。
       if (
         (logType === 'api_request' || logType === 'api_response' || logType === 'api_auth' || logType === 'api_status') &&
-        entry.level <= LogLevel.INFO
+        (entry.level <= LogLevel.INFO || (logType === 'api_response' && responseStatus !== undefined && responseStatus >= 400 && responseStatus < 500))
       ) {
         return;
       }

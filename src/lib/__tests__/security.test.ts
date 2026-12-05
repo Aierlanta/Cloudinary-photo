@@ -14,7 +14,8 @@ import {
   validateRequestSize,
   withSecurity,
   clearRateLimitStore,
-  getRateLimitStats
+  getRateLimitStats,
+  getUploadRateLimitMax
 } from '../security';
 import { AppError, ErrorType } from '@/types/errors';
 
@@ -460,6 +461,66 @@ describe('安全中间件测试', () => {
       // 验证限流相关头仍然存在
       expect(response.headers.get('X-RateLimit-Remaining')).toBeDefined();
       expect(response.headers.get('Retry-After')).toBeDefined();
+    });
+
+    it('Retry-After 即使 resetTime 已过期也应至少为 1 秒', () => {
+      const pastResetTime = Date.now() - 5000;
+      const response = createRateLimitResponse('请求过于频繁', pastResetTime, 0);
+      expect(Number(response.headers.get('Retry-After'))).toBeGreaterThanOrEqual(1);
+      expect(Number(response.headers.get('X-RateLimit-Reset'))).toBeGreaterThanOrEqual(1);
+    });
+
+    it('单次限流检查仅应查询一次 getIPRateLimit 并复用于 checkIPTotalLimit', async () => {
+      const customLimit = {
+        ip: '192.168.1.88',
+        maxRequests: 30,
+        windowMs: 60000,
+        maxTotal: 100
+      } as any;
+      mockGetIPRateLimit.mockResolvedValue(customLimit);
+
+      const mockRequest = {
+        nextUrl: { pathname: '/api/test' },
+        headers: new Map([['x-forwarded-for', '192.168.1.88']])
+      } as any;
+
+      await rateLimit({ windowMs: 60000, maxRequests: 60 })(mockRequest);
+
+      expect(mockGetIPRateLimit).toHaveBeenCalledTimes(1);
+      expect(mockCheckIPTotalLimit).toHaveBeenCalledWith('192.168.1.88', customLimit);
+    });
+
+    it('upload 限流默认应为 180/min 且支持通过 UPLOAD_RATE_LIMIT_MAX 配置', () => {
+      const prev = process.env.UPLOAD_RATE_LIMIT_MAX;
+      delete process.env.UPLOAD_RATE_LIMIT_MAX;
+      expect(getUploadRateLimitMax()).toBe(180);
+
+      process.env.UPLOAD_RATE_LIMIT_MAX = '240';
+      expect(getUploadRateLimitMax()).toBe(240);
+
+      process.env.UPLOAD_RATE_LIMIT_MAX = '-10';
+      expect(getUploadRateLimitMax()).toBe(180);
+
+      if (prev === undefined) {
+        delete process.env.UPLOAD_RATE_LIMIT_MAX;
+      } else {
+        process.env.UPLOAD_RATE_LIMIT_MAX = prev;
+      }
+    });
+
+    it('非法 TGSTATE_BASE_URL 不应导致 setSecurityHeaders 崩溃', () => {
+      const prev = process.env.TGSTATE_BASE_URL;
+      process.env.TGSTATE_BASE_URL = 'not-a-valid-url';
+      const mockResponse = { headers: new Map<string, string>() } as any;
+
+      expect(() => setSecurityHeaders(mockResponse)).not.toThrow();
+      expect(mockResponse.headers.get('Content-Security-Policy')).toContain("default-src 'self'");
+
+      if (prev === undefined) {
+        delete process.env.TGSTATE_BASE_URL;
+      } else {
+        process.env.TGSTATE_BASE_URL = prev;
+      }
     });
   });
 });

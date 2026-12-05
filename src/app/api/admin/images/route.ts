@@ -15,8 +15,9 @@ import { AppError, ErrorType } from '@/types/errors';
 import { Image } from '@/types/models';
 import { StorageProvider } from '@/lib/storage/base';
 import { storageServiceManager } from '@/lib/storage/factory';
-import { StorageDatabaseService } from '@/lib/database/storage';
+import { storageDatabaseService } from '@/lib/database/storage';
 import { applyProxyToImageUrls, applyProxyToImageUrl } from '@/lib/image-utils';
+import { redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
 import {
   ImageListRequestSchema,
   ImageUploadRequestSchema,
@@ -207,10 +208,10 @@ async function uploadImage(request: NextRequest): Promise<Response> {
       tags: uploadParams.tags
     });
 
-    // 保存到数据库
+    // 保存到数据库（优先保存 HTTPS secure_url）
     image = await databaseService.saveImage({
       publicId: cloudinaryResult.public_id,
-      url: cloudinaryResult.url,
+      url: cloudinaryResult.secure_url || cloudinaryResult.url,
       width: cloudinaryResult.width,
       height: cloudinaryResult.height,
       title: uploadParams.title,
@@ -220,8 +221,7 @@ async function uploadImage(request: NextRequest): Promise<Response> {
       ownerNodeId: ownerNode.id
     });
   } else {
-    // 使用新的多图床架构
-    const storageDatabaseService = new StorageDatabaseService();
+    // 使用新的多图床架构（复用全局单例 storageDatabaseService）
     const storageService = storageServiceManager.getService(selectedProviderString as StorageProvider);
 
     let savedImage;
@@ -239,7 +239,7 @@ async function uploadImage(request: NextRequest): Promise<Response> {
 
       console.log(`[上传] ${selectedProviderString} 上传成功:`, {
         publicId: uploadResult.publicId,
-        url: uploadResult.url?.substring(0, 100)
+        url: uploadResult.url ? redactTelegramBotTokenInUrl(uploadResult.url).substring(0, 100) : ''
       });
 
       // 保存到数据库
@@ -324,46 +324,51 @@ export const POST = withErrorHandler(
 
 /**
  * DELETE /api/admin/images
- * 批量删除图片
+ * 批量删除图片（批量查库 + 有界并发删远端 + 单事务删库）
  */
 async function bulkDeleteImages(request: NextRequest): Promise<Response> {
   const body = await request.json();
 
   // 验证请求参数
   const validatedParams = BulkDeleteRequestSchema.parse(body);
+  const uniqueIds = Array.from(new Set(validatedParams.imageIds));
 
-  const deletedIds: string[] = [];
-  const failedIds: string[] = [];
+  // 一次查出所有待删除图片，消除 N+1
+  const existingImages = await databaseService.getImagesByIds(uniqueIds);
+  const existingMap = new Map(existingImages.map((img) => [img.id, img]));
 
-  // 逐个删除图片
-  for (const imageId of validatedParams.imageIds) {
-    try {
-      // 获取图片信息
-      const image = await databaseService.getImage(imageId);
-      if (!image) {
-        failedIds.push(imageId);
-        continue;
-      }
+  const missingIds = uniqueIds.filter((id) => !existingMap.has(id));
+  const cloudinaryImages = isStorageEnabled(StorageProvider.CLOUDINARY)
+    ? existingImages.filter((img) => img.primaryProvider === 'cloudinary')
+    : [];
 
-      try {
-        // 仅当该图片的主要图床为 Cloudinary 且 Cloudinary 已启用时，才尝试删除远端资源
-        if (image.primaryProvider === 'cloudinary' && isStorageEnabled(StorageProvider.CLOUDINARY)) {
-          const cloudinaryService = CloudinaryService.getInstance();
-          await cloudinaryService.deleteImage(image.publicId);
+  // 有界并发删除 Cloudinary 远端资源（并发度 5，远端失败不阻断数据库删除）
+  if (cloudinaryImages.length > 0) {
+    const cloudinaryService = CloudinaryService.getInstance();
+    const REMOTE_DELETE_CONCURRENCY = 5;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < cloudinaryImages.length) {
+        const index = cursor++;
+        const img = cloudinaryImages[index];
+        try {
+          await cloudinaryService.deleteImage(img.publicId);
+        } catch (error) {
+          console.warn(`从Cloudinary删除图片 ${img.id} 失败，继续删除数据库记录:`, error);
         }
-      } catch (error) {
-        console.warn(`从Cloudinary删除图片 ${imageId} 失败，继续删除数据库记录:`, error);
       }
+    };
 
-      // 从数据库删除图片记录
-      await databaseService.deleteImage(imageId);
-      deletedIds.push(imageId);
-
-    } catch (error) {
-      console.error(`删除图片 ${imageId} 失败:`, error);
-      failedIds.push(imageId);
-    }
+    await Promise.all(
+      Array.from({ length: Math.min(REMOTE_DELETE_CONCURRENCY, cloudinaryImages.length) }, () => worker())
+    );
   }
+
+  // 单事务批量删除数据库记录并更新分组计数
+  const existingIds = existingImages.map((img) => img.id);
+  const { deletedIds, missingIds: txMissingIds } = await databaseService.bulkDeleteImages(existingIds);
+  const failedIds = [...missingIds, ...txMissingIds];
 
   const response: APIResponse = {
     success: true,

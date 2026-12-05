@@ -6,12 +6,29 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { setSecurityHeaders } from '@/lib/security';
 
+const EXPOSED_CORS_HEADERS =
+  'Retry-After, X-RateLimit-Remaining, X-RateLimit-Reset, X-Request-ID, X-Transfer-Mode, Content-Disposition';
+const ALLOWED_CORS_HEADERS =
+  'Content-Type, Authorization, X-Requested-With, X-Admin-Password';
+
+let cachedCorsOriginsRaw: string | undefined;
+let cachedCorsOrigins: string[] = [];
+
+function getConfiguredCorsOrigins(): string[] {
+  const raw = process.env.CORS_ALLOWED_ORIGINS || '';
+  if (raw !== cachedCorsOriginsRaw) {
+    cachedCorsOriginsRaw = raw;
+    cachedCorsOrigins = raw
+      .split(',')
+      .map((value) => value.trim())
+      .filter(Boolean);
+  }
+  return cachedCorsOrigins;
+}
+
 function resolveAllowedOrigin(request: NextRequest): string | null {
   const origin = request.headers.get('origin');
-  const configuredOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((value) => value.trim())
-    .filter(Boolean);
+  const configuredOrigins = getConfiguredCorsOrigins();
 
   // 无 Origin（如同源导航、curl）：公共 API 放行
   if (!origin) {
@@ -35,31 +52,32 @@ function resolveAllowedOrigin(request: NextRequest): string | null {
 export function middleware(request: NextRequest) {
   // 创建响应
   const response = NextResponse.next();
-  
-  // 设置安全头
+
+  // 设置安全头（内部已缓存 CSP 字符串，避免重复解析环境变量）
   const secureResponse = setSecurityHeaders(response);
-  
+
   // 添加CORS头（仅对API路由）
   if (request.nextUrl.pathname.startsWith('/api/')) {
     const allowedOrigin = resolveAllowedOrigin(request);
     if (allowedOrigin) {
       secureResponse.headers.set('Access-Control-Allow-Origin', allowedOrigin);
     }
-    secureResponse.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    secureResponse.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    secureResponse.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    secureResponse.headers.set('Access-Control-Allow-Headers', ALLOWED_CORS_HEADERS);
+    secureResponse.headers.set('Access-Control-Expose-Headers', EXPOSED_CORS_HEADERS);
     secureResponse.headers.set('Access-Control-Max-Age', '86400');
     secureResponse.headers.set('Vary', 'Origin');
-    
+
     // 处理预检请求
     if (request.method === 'OPTIONS') {
       return new NextResponse(null, { status: 200, headers: secureResponse.headers });
     }
   }
-  
+
   // 添加请求ID用于日志追踪
   const requestId = crypto.randomUUID();
   secureResponse.headers.set('X-Request-ID', requestId);
-  
+
   return secureResponse;
 }
 

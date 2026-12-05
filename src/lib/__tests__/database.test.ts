@@ -64,15 +64,7 @@ jest.mock('@prisma/client', () => {
     $transaction: jest.fn(),
   };
 
-  mockPrisma.$transaction.mockImplementation(async (handler) =>
-    handler({
-      counter: {
-        findUnique: mockPrisma.counter.findUnique,
-        create: mockPrisma.counter.create,
-        update: mockPrisma.counter.update,
-      },
-    })
-  );
+  mockPrisma.$transaction.mockImplementation(async (handler) => handler(mockPrisma));
 
   return {
     PrismaClient: jest.fn().mockImplementation(() => mockPrisma),
@@ -118,6 +110,8 @@ describe('DatabaseService', () => {
 
     // 创建新的数据库服务实例
     databaseService = new DatabaseService();
+    mockPrisma.$transaction.mockImplementation(async (handler: any) => handler(mockPrisma));
+    mockPrisma.$queryRaw.mockReset();
 
     mockPrisma.systemLog.create.mockResolvedValue({});
     mockPrisma.swarmConfig.findUnique.mockResolvedValue({
@@ -374,7 +368,7 @@ describe('DatabaseService', () => {
       expect(result).toBeNull();
     });
 
-    it('应该按时间窗口权重选择窗口内图片', async () => {
+    it('应该按时间窗口权重选择窗口内图片（候选ID池 + PK回表）', async () => {
       const start = new Date('2026-05-01T00:00:00.000Z');
       const end = new Date('2026-05-31T23:59:59.000Z');
       const insideRow = createRandomImageRow({
@@ -384,13 +378,16 @@ describe('DatabaseService', () => {
         uploadedAt: new Date('2026-05-15T00:00:00.000Z')
       });
 
-      mockPrisma.image.count
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(10);
-      mockPrisma.image.findMany.mockResolvedValueOnce([insideRow]);
+      mockPrisma.image.count.mockResolvedValueOnce(3);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_in_1', uploadedAt: new Date('2026-05-10T00:00:00.000Z') },
+        { id: 'img_weighted', uploadedAt: new Date('2026-05-15T00:00:00.000Z') },
+        { id: 'img_out_1', uploadedAt: new Date('2026-04-15T00:00:00.000Z') }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(insideRow);
       const randomSpy = jest.spyOn(Math, 'random')
         .mockReturnValueOnce(0.2)
-        .mockReturnValueOnce(0.5);
+        .mockReturnValueOnce(0.6);
 
       const result = await databaseService.selectRandomImages({
         count: 1,
@@ -404,54 +401,12 @@ describe('DatabaseService', () => {
         }
       });
 
-      expect(mockPrisma.image.count).toHaveBeenNthCalledWith(1, {
-        where: {
-          AND: [
-            {},
-            {
-              uploadedAt: {
-                gte: start,
-                lte: end
-              }
-            }
-          ]
-        }
+      expect(mockPrisma.image.findMany).toHaveBeenCalledWith({
+        where: {},
+        select: { id: true, uploadedAt: true }
       });
-      expect(mockPrisma.image.count).toHaveBeenNthCalledWith(2, {
-        where: {
-          AND: [
-            {},
-            {
-              OR: [
-                {
-                  uploadedAt: {
-                    lt: start
-                  }
-                },
-                {
-                  uploadedAt: {
-                    gt: end
-                  }
-                }
-              ]
-            }
-          ]
-        }
-      });
-      expect(mockPrisma.image.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: {
-          AND: [
-            {},
-            {
-              uploadedAt: {
-                gte: start,
-                lte: end
-              }
-            }
-          ]
-        },
-        skip: 1,
-        take: 1
+      expect(mockPrisma.image.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'img_weighted' }
       }));
       expect(result).toMatchObject({
         images: [
@@ -461,8 +416,26 @@ describe('DatabaseService', () => {
           }
         ],
         queryCount: 3,
-        candidateCount: 12
+        candidateCount: 3
       });
+
+      // 第二次请求应命中内存候选 ID 池，仅 1 次主键 findUnique，不再 count/findMany
+      mockPrisma.image.findUnique.mockResolvedValueOnce(insideRow);
+      randomSpy.mockReturnValueOnce(0.1).mockReturnValueOnce(0.6);
+      const cachedResult = await databaseService.selectRandomImages({
+        count: 1,
+        includeTelegram: true,
+        timeWeighting: {
+          start,
+          end,
+          weight: 5,
+          source: 'fixed',
+          cacheKey: 'fixed:test'
+        }
+      });
+      expect(mockPrisma.image.count).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(1);
+      expect(cachedResult.queryCount).toBe(1);
 
       randomSpy.mockRestore();
     });
@@ -476,13 +449,17 @@ describe('DatabaseService', () => {
         uploadedAt: new Date('2026-04-15T00:00:00.000Z')
       });
 
-      mockPrisma.image.count
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(10);
-      mockPrisma.image.findMany.mockResolvedValueOnce([outsideRow]);
+      mockPrisma.image.count.mockResolvedValueOnce(3);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_in_1', uploadedAt: new Date('2026-05-10T00:00:00.000Z') },
+        { id: 'img_outside_weighted', uploadedAt: new Date('2026-04-15T00:00:00.000Z') },
+        { id: 'img_out_2', uploadedAt: new Date('2026-04-20T00:00:00.000Z') }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(outsideRow);
+      // inside=1 * weight=5 => 5, outside=2 => total=7; 0.85 * 7 = 5.95 >= 5 => outside[0]
       const randomSpy = jest.spyOn(Math, 'random')
-        .mockReturnValueOnce(0.75)
-        .mockReturnValueOnce(0.3);
+        .mockReturnValueOnce(0.85)
+        .mockReturnValueOnce(0.1);
 
       const result = await databaseService.selectRandomImages({
         count: 1,
@@ -496,28 +473,8 @@ describe('DatabaseService', () => {
         }
       });
 
-      expect(mockPrisma.image.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: {
-          AND: [
-            {},
-            {
-              OR: [
-                {
-                  uploadedAt: {
-                    lt: start
-                  }
-                },
-                {
-                  uploadedAt: {
-                    gt: end
-                  }
-                }
-              ]
-            }
-          ]
-        },
-        skip: 3,
-        take: 1
+      expect(mockPrisma.image.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'img_outside_weighted' }
       }));
       expect(result).toMatchObject({
         images: [
@@ -527,7 +484,7 @@ describe('DatabaseService', () => {
           }
         ],
         queryCount: 3,
-        candidateCount: 12
+        candidateCount: 3
       });
 
       randomSpy.mockRestore();
@@ -538,13 +495,16 @@ describe('DatabaseService', () => {
       const end = new Date('2026-05-31T23:59:59.000Z');
       const insideRow = createRandomImageRow({
         id: 'img_inside_only',
-        publicId: 'inside_only'
+        publicId: 'inside_only',
+        uploadedAt: new Date('2026-05-15T00:00:00.000Z')
       });
 
-      mockPrisma.image.count
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(0);
-      mockPrisma.image.findMany.mockResolvedValueOnce([insideRow]);
+      mockPrisma.image.count.mockResolvedValueOnce(2);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_in_a', uploadedAt: new Date('2026-05-10T00:00:00.000Z') },
+        { id: 'img_inside_only', uploadedAt: new Date('2026-05-15T00:00:00.000Z') }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(insideRow);
       const randomSpy = jest.spyOn(Math, 'random')
         .mockReturnValueOnce(0.99)
         .mockReturnValueOnce(0.5);
@@ -561,20 +521,8 @@ describe('DatabaseService', () => {
         }
       });
 
-      expect(mockPrisma.image.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: {
-          AND: [
-            {},
-            {
-              uploadedAt: {
-                gte: start,
-                lte: end
-              }
-            }
-          ]
-        },
-        skip: 1,
-        take: 1
+      expect(mockPrisma.image.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'img_inside_only' }
       }));
       expect(result.images[0]).toMatchObject({
         id: 'img_inside_only',
@@ -593,10 +541,13 @@ describe('DatabaseService', () => {
         uploadedAt: new Date('2026-06-15T00:00:00.000Z')
       });
 
-      mockPrisma.image.count
-        .mockResolvedValueOnce(0)
-        .mockResolvedValueOnce(3);
-      mockPrisma.image.findMany.mockResolvedValueOnce([outsideRow]);
+      mockPrisma.image.count.mockResolvedValueOnce(3);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_o1', uploadedAt: new Date('2026-06-10T00:00:00.000Z') },
+        { id: 'img_o2', uploadedAt: new Date('2026-06-12T00:00:00.000Z') },
+        { id: 'img_outside_only', uploadedAt: new Date('2026-06-15T00:00:00.000Z') }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(outsideRow);
       const randomSpy = jest.spyOn(Math, 'random')
         .mockReturnValueOnce(0.01)
         .mockReturnValueOnce(0.7);
@@ -613,33 +564,77 @@ describe('DatabaseService', () => {
         }
       });
 
-      expect(mockPrisma.image.findMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: {
-          AND: [
-            {},
-            {
-              OR: [
-                {
-                  uploadedAt: {
-                    lt: start
-                  }
-                },
-                {
-                  uploadedAt: {
-                    gt: end
-                  }
-                }
-              ]
-            }
-          ]
-        },
-        skip: 2,
-        take: 1
+      expect(mockPrisma.image.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'img_outside_only' }
       }));
       expect(result.images[0]).toMatchObject({
         id: 'img_outside_only',
         publicId: 'outside_only'
       });
+
+      randomSpy.mockRestore();
+    });
+
+    it('超大候选池（>50000）应自动降级为 deferred-join 覆盖索引 OFFSET 抽样', async () => {
+      const row = createRandomImageRow({
+        id: 'img_huge_pool',
+        publicId: 'huge_pool'
+      });
+
+      mockPrisma.image.count
+        .mockResolvedValueOnce(60000)
+        .mockResolvedValueOnce(60000);
+      mockPrisma.image.findMany.mockResolvedValueOnce([{ id: 'img_huge_pool' }]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(row);
+      const randomSpy = jest.spyOn(Math, 'random').mockReturnValueOnce(0.5);
+
+      const result = await databaseService.selectRandomImages({
+        count: 1,
+        includeTelegram: true
+      });
+
+      expect(mockPrisma.image.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        select: { id: true },
+        skip: 30000,
+        take: 1
+      }));
+      expect(result.images[0]).toMatchObject({
+        id: 'img_huge_pool',
+        publicId: 'huge_pool'
+      });
+
+      randomSpy.mockRestore();
+    });
+
+    it('写入或失效缓存后应清空随机候选 ID 池', async () => {
+      const row1 = createRandomImageRow({ id: 'img_pool_1', publicId: 'pool_1' });
+      const row2 = createRandomImageRow({ id: 'img_pool_2', publicId: 'pool_2' });
+
+      mockPrisma.image.count
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(2);
+      mockPrisma.image.findMany
+        .mockResolvedValueOnce([{ id: 'img_pool_1', uploadedAt: new Date() }])
+        .mockResolvedValueOnce([
+          { id: 'img_pool_1', uploadedAt: new Date() },
+          { id: 'img_pool_2', uploadedAt: new Date() }
+        ]);
+      mockPrisma.image.findUnique
+        .mockResolvedValueOnce(row1)
+        .mockResolvedValueOnce(row2);
+
+      const randomSpy = jest.spyOn(Math, 'random')
+        .mockReturnValueOnce(0)
+        .mockReturnValueOnce(0.9);
+
+      const first = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+      expect(first.images[0].id).toBe('img_pool_1');
+
+      databaseService.invalidateGroupAndStatsCache();
+
+      const second = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+      expect(second.images[0].id).toBe('img_pool_2');
+      expect(mockPrisma.image.count).toHaveBeenCalledTimes(2);
 
       randomSpy.mockRestore();
     });
@@ -653,7 +648,10 @@ describe('DatabaseService', () => {
       });
 
       mockPrisma.image.count.mockResolvedValueOnce(1);
-      mockPrisma.image.findMany.mockResolvedValueOnce([allowedRow]);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_allowed', uploadedAt: allowedRow.uploadedAt }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(allowedRow);
       const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
 
       const result = await databaseService.selectRandomImages({
@@ -694,7 +692,10 @@ describe('DatabaseService', () => {
       });
 
       mockPrisma.image.count.mockResolvedValueOnce(1);
-      mockPrisma.image.findMany.mockResolvedValueOnce([nullOwnerRow]);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_null_owner', uploadedAt: nullOwnerRow.uploadedAt }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(nullOwnerRow);
       const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
 
       const result = await databaseService.selectRandomImages({
@@ -735,7 +736,10 @@ describe('DatabaseService', () => {
       });
 
       mockPrisma.image.count.mockResolvedValueOnce(1);
-      mockPrisma.image.findMany.mockResolvedValueOnce([allowedRow]);
+      mockPrisma.image.findMany.mockResolvedValueOnce([
+        { id: 'img_owned', uploadedAt: allowedRow.uploadedAt }
+      ]);
+      mockPrisma.image.findUnique.mockResolvedValueOnce(allowedRow);
       const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0);
 
       const result = await databaseService.selectRandomImages({
@@ -764,6 +768,35 @@ describe('DatabaseService', () => {
       });
 
       randomSpy.mockRestore();
+    });
+
+    it('搜索图片不应传入 MySQL 不支持的 mode: insensitive', async () => {
+      mockPrisma.image.count.mockResolvedValueOnce(0);
+      mockPrisma.image.findMany.mockResolvedValueOnce([]);
+
+      await databaseService.getImages({ page: 1, limit: 20, search: 'Sunset' });
+
+      expect(mockPrisma.image.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: {
+          OR: [
+            { title: { contains: 'Sunset' } },
+            { description: { contains: 'Sunset' } },
+            { tags: { contains: 'Sunset' } }
+          ]
+        }
+      }));
+    });
+
+    it('getSwarmConfig 应命中缓存并在 updateSwarmConfig 后失效', async () => {
+      const first = await databaseService.getSwarmConfig();
+      const second = await databaseService.getSwarmConfig();
+      expect(first).not.toBeNull();
+      expect(second).toEqual(first);
+      expect(mockPrisma.swarmConfig.findUnique).toHaveBeenCalledTimes(1);
+
+      await databaseService.updateSwarmConfig(first!);
+      await databaseService.getSwarmConfig();
+      expect(mockPrisma.swarmConfig.findUnique).toHaveBeenCalledTimes(2);
     });
   });
 
