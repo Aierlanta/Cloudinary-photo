@@ -93,26 +93,8 @@ export async function adjustImageTransparency(
       bgColor: backgroundColor
     });
     
-    // 获取原始图片信息
-    const image = sharp(imageBuffer);
-    const metadata = await image.metadata();
-    
-    if (!metadata.width || !metadata.height) {
-      throw new Error('无法获取图片尺寸');
-    }
-    
-    // 创建背景层（使用背景颜色）
-    const background = sharp({
-      create: {
-        width: metadata.width,
-        height: metadata.height,
-        channels: 4,
-        background: backgroundColor
-      }
-    });
-    
-    // 将原图转换为PNG并应用透明度
-    const foreground = await sharp(imageBuffer)
+    // 将原图应用透明度并输出为 raw RGBA，避免无损 PNG 编解码开销与临时内存峰值
+    const { data: foregroundRaw, info: foregroundInfo } = await sharp(imageBuffer)
       .ensureAlpha()
       .composite([{
         input: Buffer.from([255, 255, 255, Math.round(clampedOpacity * 255)]),
@@ -124,13 +106,25 @@ export async function adjustImageTransparency(
         tile: true,
         blend: 'dest-in'
       }])
-      .png()
-      .toBuffer();
-    
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
     // 合成背景和前景，输出为JPEG格式
-    const result = await background
+    const result = await sharp({
+      create: {
+        width: foregroundInfo.width,
+        height: foregroundInfo.height,
+        channels: 4,
+        background: backgroundColor
+      }
+    })
       .composite([{
-        input: foreground,
+        input: foregroundRaw,
+        raw: {
+          width: foregroundInfo.width,
+          height: foregroundInfo.height,
+          channels: foregroundInfo.channels
+        },
         blend: 'over'
       }])
       .flatten() // 展平图层，移除Alpha通道
@@ -201,6 +195,44 @@ function clampQuality(value?: number): number | undefined {
   return Math.max(1, Math.min(100, Math.round(value)));
 }
 
+function applyOutputFormat(
+  sharpInstance: sharp.Sharp,
+  format: OutputFormat,
+  quality?: number
+): sharp.Sharp {
+  const clampedQuality = clampQuality(quality);
+
+  switch (format) {
+    case 'jpeg':
+      return sharpInstance.jpeg({
+        quality: clampedQuality ?? 90,
+        mozjpeg: true,
+        chromaSubsampling: '4:4:4'
+      });
+    case 'png': {
+      const compressionLevel =
+        typeof clampedQuality === 'number'
+          ? Math.max(0, Math.min(9, Math.round((100 - clampedQuality) / 11)))
+          : 6;
+      return sharpInstance.png({
+        compressionLevel,
+        palette: true
+      });
+    }
+    case 'webp':
+      return sharpInstance.webp({
+        quality: clampedQuality ?? 85,
+        smartSubsample: true
+      });
+    case 'gif':
+      return sharpInstance.gif({
+        reoptimise: true
+      });
+    default:
+      throw new Error(`Unsupported output format: ${format}`);
+  }
+}
+
 /**
  * 调整输出图片的格式与质量
  */
@@ -208,44 +240,8 @@ export async function convertImageOutput(
   imageBuffer: Buffer,
   options: { format: OutputFormat; quality?: number }
 ): Promise<{ buffer: Buffer; mimeType: string }> {
-  const { format } = options;
-  const quality = clampQuality(options.quality);
-
-  let sharpInstance = sharp(imageBuffer);
-
-  switch (format) {
-    case 'jpeg':
-      sharpInstance = sharpInstance.jpeg({
-        quality: quality ?? 90,
-        mozjpeg: true,
-        chromaSubsampling: '4:4:4'
-      });
-      break;
-    case 'png': {
-      const compressionLevel =
-        typeof quality === 'number' ? Math.max(0, Math.min(9, Math.round((100 - quality) / 11))) : 6;
-      sharpInstance = sharpInstance.png({
-        compressionLevel,
-        palette: true
-      });
-      break;
-    }
-    case 'webp':
-      sharpInstance = sharpInstance.webp({
-        quality: quality ?? 85,
-        smartSubsample: true
-      });
-      break;
-    case 'gif':
-      sharpInstance = sharpInstance.gif({
-        reoptimise: true
-      });
-      break;
-    default:
-      throw new Error(`Unsupported output format: ${format}`);
-  }
-
-  const buffer = await sharpInstance.toBuffer();
+  const { format, quality } = options;
+  const buffer = await applyOutputFormat(sharp(imageBuffer), format, quality).toBuffer();
   return {
     buffer,
     mimeType: OUTPUT_MIME_MAP[format]
@@ -270,6 +266,119 @@ export async function resizeImage(
     .toBuffer({ resolveWithObject: true });
 
   const mimeType = info.format ? OUTPUT_MIME_MAP[info.format as OutputFormat] : undefined;
+  return {
+    buffer: data,
+    mimeType
+  };
+}
+
+export interface ImageTransformPipelineOptions {
+  transparency?: TransparencyOptions | null;
+  width?: number;
+  height?: number;
+  fit?: ResizeFit;
+  format?: OutputFormat;
+  quality?: number;
+  fallbackMimeType?: string;
+}
+
+const MIME_TO_OUTPUT_FORMAT: Record<string, OutputFormat> = {
+  'image/jpeg': 'jpeg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif'
+};
+
+/**
+ * 单次管线完成 resize -> transparency 合成 -> 最终格式/质量编码，
+ * 避免多段 decode/encode（以及中间无损 PNG）带来的 CPU/RAM 峰值与二次有损压缩。
+ */
+export async function transformImagePipeline(
+  imageBuffer: Buffer,
+  options: ImageTransformPipelineOptions
+): Promise<{ buffer: Buffer; mimeType: string }> {
+  const { transparency, width, height, fit, format, quality, fallbackMimeType } = options;
+  const needsResize = Boolean(width || height);
+  const needsEncode = Boolean(format || typeof quality !== 'undefined');
+
+  if (!transparency && !needsResize && !needsEncode) {
+    return {
+      buffer: imageBuffer,
+      mimeType: fallbackMimeType || 'image/jpeg'
+    };
+  }
+
+  const resizeFit = fit === 'contain' ? 'contain' : 'cover';
+
+  if (transparency) {
+    const clampedOpacity = Math.max(0, Math.min(1, transparency.opacity));
+    const backgroundColor = parseBackgroundColor(transparency.bgColor);
+
+    let fgPipeline = sharp(imageBuffer);
+    if (needsResize) {
+      fgPipeline = fgPipeline.resize({ width, height, fit: resizeFit });
+    }
+
+    const { data: fgRaw, info: fgInfo } = await fgPipeline
+      .ensureAlpha()
+      .composite([{
+        input: Buffer.from([255, 255, 255, Math.round(clampedOpacity * 255)]),
+        raw: { width: 1, height: 1, channels: 4 },
+        tile: true,
+        blend: 'dest-in'
+      }])
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    let composed = sharp({
+      create: {
+        width: fgInfo.width,
+        height: fgInfo.height,
+        channels: 4,
+        background: backgroundColor
+      }
+    })
+      .composite([{
+        input: fgRaw,
+        raw: {
+          width: fgInfo.width,
+          height: fgInfo.height,
+          channels: fgInfo.channels
+        },
+        blend: 'over'
+      }])
+      .flatten();
+
+    const targetFormat: OutputFormat = format ?? 'jpeg';
+    composed = applyOutputFormat(composed, targetFormat, quality);
+    const buffer = await composed.toBuffer();
+    return {
+      buffer,
+      mimeType: OUTPUT_MIME_MAP[targetFormat]
+    };
+  }
+
+  // 无透明度合成：单次 sharp 管线完成 resize + 编码
+  let pipeline = sharp(imageBuffer);
+  if (needsResize) {
+    pipeline = pipeline.resize({ width, height, fit: resizeFit });
+  }
+
+  if (needsEncode) {
+    const baseMime = (fallbackMimeType || '').toLowerCase();
+    const targetFormat: OutputFormat = format ?? (MIME_TO_OUTPUT_FORMAT[baseMime] || 'jpeg');
+    pipeline = applyOutputFormat(pipeline, targetFormat, quality);
+    const buffer = await pipeline.toBuffer();
+    return {
+      buffer,
+      mimeType: OUTPUT_MIME_MAP[targetFormat]
+    };
+  }
+
+  const { data, info } = await pipeline.toBuffer({ resolveWithObject: true });
+  const mimeType = info.format
+    ? (OUTPUT_MIME_MAP[info.format as OutputFormat] ?? fallbackMimeType ?? 'image/jpeg')
+    : (fallbackMimeType ?? 'image/jpeg');
   return {
     buffer: data,
     mimeType

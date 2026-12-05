@@ -60,16 +60,27 @@ export function createMultiStorageManager(): MultiStorageManager {
   // ✅ 修复问题 #1：前置验证，确保至少有一个服务启用
   validateAtLeastOneEnabled();
 
-  // 计算已启用的提供商（使用统一配置模块）
-  const availableProviders = getEnabledProviders();
+  // 计算已启用的可上传提供商（排除仅记录外链的 CUSTOM，防止被误选为 backup 触发 UNSUPPORTED_PROVIDER）
+  const availableProviders = getEnabledProviders().filter(p => p !== StorageProvider.CUSTOM);
+  if (availableProviders.length === 0) {
+    throw new StorageError(
+      '未启用任何可上传的图床服务（Cloudinary、tgState 或 Telegram）',
+      StorageProvider.CLOUDINARY,
+      'NO_UPLOAD_STORAGE_ENABLED'
+    );
+  }
 
   // 根据开关矫正 Primary/Backup
-  // 注意：此时 availableProviders 至少有一个元素（已通过 validateAtLeastOneEnabled 验证）
-  const effectivePrimary = isStorageEnabled(config.primaryProvider)
-    ? config.primaryProvider
-    : availableProviders[0]; // 安全：availableProviders 不为空
+  const effectivePrimary =
+    config.primaryProvider !== StorageProvider.CUSTOM && isStorageEnabled(config.primaryProvider)
+      ? config.primaryProvider
+      : availableProviders[0];
 
-  let effectiveBackup = (config.backupProvider && isStorageEnabled(config.backupProvider))
+  let effectiveBackup = (
+    config.backupProvider &&
+    config.backupProvider !== StorageProvider.CUSTOM &&
+    isStorageEnabled(config.backupProvider)
+  )
     ? config.backupProvider
     : undefined;
 

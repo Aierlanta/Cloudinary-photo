@@ -5,7 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
-import { fetchTelegramImage } from '@/lib/telegram-image-fetch';
+import { fetchTelegramImageStream } from '@/lib/telegram-image-fetch';
 
 // 该路由依赖查询参数与外部请求，必须禁用静态优化
 export const dynamic = 'force-dynamic';
@@ -118,7 +118,12 @@ function buildInlineContentDisposition(filenameWithExt: string): string {
 /**
  * 构建图片响应头，包含正确的 Content-Disposition
  */
-function buildImageHeaders(contentType: string, filePath?: string | null, fileId?: string | null): HeadersInit {
+function buildImageHeaders(
+  contentType: string,
+  filePath?: string | null,
+  fileId?: string | null,
+  contentLength?: number
+): HeadersInit {
   const ext = getFileExtension(filePath, contentType);
   const normalizedContentType = normalizeImageContentType(contentType, ext);
   // 文件名：优先从 file_path 提取，否则使用 file_id 的前 16 位
@@ -133,24 +138,28 @@ function buildImageHeaders(contentType: string, filePath?: string | null, fileId
   }
 
   const filenameWithExt = `${filename}.${ext}`;
-  return {
+  const headers: Record<string, string> = {
     'Content-Type': normalizedContentType,
     'Content-Disposition': buildInlineContentDisposition(filenameWithExt),
     'Cache-Control': 'public, max-age=31536000, immutable',
     'X-Content-Type-Options': 'nosniff',
   };
+  if (typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength > 0) {
+    headers['Content-Length'] = String(contentLength);
+  }
+  return headers;
 }
 
 /**
  * GET /api/telegram/image?file_id=xxx
- * 通过 file_id 获取 Telegram 图片
+ * 通过 file_id 流式获取 Telegram 图片
  * 也支持只传 file_path（用于兼容没有存储 file_id 的旧图片）
  */
 export async function GET(request: NextRequest) {
   try {
     const searchParams = request.nextUrl.searchParams;
     const fileId = searchParams.get('file_id');
-    const result = await fetchTelegramImage({
+    const result = await fetchTelegramImageStream({
       fileId,
       botId: searchParams.get('bot_id'), // 可选：用于精确选择 token
       filePath: searchParams.get('file_path') // 可选：直接传入 file_path 以跳过 getFile
@@ -160,9 +169,9 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(result.body, { status: result.status });
     }
 
-    return new NextResponse(result.buffer, {
+    return new NextResponse(result.stream, {
       status: 200,
-      headers: buildImageHeaders(result.contentType, result.filePath, fileId),
+      headers: buildImageHeaders(result.contentType, result.filePath, fileId, result.contentLength),
     });
   } catch (error) {
     const safeError = redactTelegramBotTokenInUrl(error instanceof Error ? error.message : String(error));

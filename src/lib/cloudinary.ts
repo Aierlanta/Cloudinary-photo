@@ -97,14 +97,30 @@ async function withRetry<T>(
   );
 }
 
+const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+function createTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  if (typeof AbortController !== 'undefined') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    return controller.signal;
+  }
+  return undefined;
+}
+
 export class CloudinaryService {
   private static instance: CloudinaryService;
   private isConfigured = false;
 
   private constructor() {
-    if (isCloudinaryEnabled()) {
-      this.ensureConfigured();
-    }
+    // 延迟配置：避免在仅启用 Telegram/tgState 的部署下，因模块导入即调用 getInstance() 而抛出异常
   }
 
   public static getInstance(): CloudinaryService {
@@ -159,28 +175,54 @@ export class CloudinaryService {
         overwrite: false
       };
 
-      // 使用重试机制上传
+      // 使用重试机制上传（附带超时保护，防止 upload_stream 永久挂起）
       const result = await withRetry(async () => {
         return new Promise<CloudinaryResponse>((resolve, reject) => {
-          cloudinary.uploader.upload_stream(
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            fn();
+          };
+
+          const stream = cloudinary.uploader.upload_stream(
             uploadOptions,
             (error, result) => {
-              if (error) {
-                reject(new CloudinaryError(
-                  `图片上传失败: ${error.message}`,
-                  { error, filename: file.name }
-                ));
-              } else if (result) {
-                resolve({
-                  ...result,
-                  asset_id: result.asset_id || '',
-                  display_name: result.display_name || result.public_id
-                } as CloudinaryResponse);
-              } else {
-                reject(new CloudinaryError('上传结果为空'));
-              }
+              finish(() => {
+                if (error) {
+                  reject(new CloudinaryError(
+                    `图片上传失败: ${error.message}`,
+                    { error, filename: file.name }
+                  ));
+                } else if (result) {
+                  resolve({
+                    ...result,
+                    asset_id: result.asset_id || '',
+                    display_name: result.display_name || result.public_id
+                  } as CloudinaryResponse);
+                } else {
+                  reject(new CloudinaryError('上传结果为空'));
+                }
+              });
             }
-          ).end(buffer);
+          );
+
+          const timer = setTimeout(() => {
+            finish(() => {
+              try {
+                (stream as { destroy?: (err?: Error) => void })?.destroy?.(new Error('Cloudinary upload timeout'));
+              } catch {
+                // ignore
+              }
+              reject(new CloudinaryError(
+                `图片上传超时 (${DEFAULT_UPLOAD_TIMEOUT_MS}ms)`,
+                { filename: file.name, timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS }
+              ));
+            });
+          }, DEFAULT_UPLOAD_TIMEOUT_MS);
+
+          stream.end(buffer);
         });
       });
 
@@ -273,8 +315,12 @@ export class CloudinaryService {
       const url = this.getImageUrl(publicId, transformations);
       
       const result = await withRetry(async () => {
-        const response = await fetch(url, { cache: 'no-store' } as RequestInit);
+        const response = await fetch(url, {
+          cache: 'no-store',
+          signal: createTimeoutSignal(DEFAULT_DOWNLOAD_TIMEOUT_MS)
+        } as RequestInit);
         if (!response.ok) {
+          await response.body?.cancel?.().catch(() => {});
           const err: any = new Error(`HTTP ${response.status}: ${response.statusText}`);
           err.status = response.status;
           throw err;

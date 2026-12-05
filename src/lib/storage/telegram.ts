@@ -169,6 +169,7 @@ export class TelegramService extends ImageStorageService {
   private readonly filePathRetryLimit = 3;
   private readonly retryDelayBase = 800;
   private botInfoCache: Map<string, { expiresAt: number; info: { id: number; username: string } }> = new Map();
+  private inflightBotInfo: Map<string, Promise<{ id: number; username: string }>> = new Map();
   private stats: {
     totalUploads: number;
     successCount: number;
@@ -199,17 +200,22 @@ export class TelegramService extends ImageStorageService {
     let botInfo: { id: number; username: string } | undefined;
 
     try {
-      // 获取 chat_id
+      // 获取 chat_id（优先本地解析 token 前缀中的 botId，避免每次冷启动额外调用 getMe）
       let chatId = this.chatId;
       if (!chatId) {
-        botInfo = await this.getBotInfo(token);
-        chatId = botInfo.id.toString();
+        const localBotId = this.extractBotIdFromToken(token);
+        if (localBotId) {
+          chatId = localBotId.toString();
+        } else {
+          botInfo = await this.getBotInfo(token);
+          chatId = botInfo.id.toString();
+        }
       }
 
       // 构建上传 URL
       const uploadUrl = `https://api.telegram.org/bot${token}/sendDocument`;
 
-      // 将 File 转换为 Buffer
+      // 读取图片尺寸（仅读取一次 ArrayBuffer 用于 sharp 元数据；FormData 直接复用原始 File/Blob，避免第三次拷贝）
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
       let width: number | undefined;
@@ -222,12 +228,13 @@ export class TelegramService extends ImageStorageService {
         console.warn('[Telegram 上传] 读取图片尺寸失败，将尝试使用缩略图尺寸回退', err);
       }
 
-      // 创建 FormData (使用 Web API FormData)
+      // 创建 FormData (直接复用 File/Blob，避免 new Blob([buffer]) 再次拷贝整个文件)
       const formData = new FormData();
-
-      // 创建 Blob 并添加到 FormData
-      const blob = new Blob([buffer], { type: file.type || 'application/octet-stream' });
-      formData.append('document', blob, file.name);
+      const uploadBlob =
+        typeof Blob !== 'undefined' && file instanceof Blob
+          ? file
+          : new Blob([buffer], { type: file.type || 'application/octet-stream' });
+      formData.append('document', uploadBlob, file.name);
       formData.append('chat_id', chatId);
 
       // 发送上传请求
@@ -376,7 +383,7 @@ export class TelegramService extends ImageStorageService {
   }
 
   /**
-   * 获取 Bot 信息
+   * 获取 Bot 信息（带缓存与并发去重）
    */
   private async getBotInfo(token: string): Promise<{ id: number; username: string }> {
     const cached = this.botInfoCache.get(token);
@@ -384,60 +391,72 @@ export class TelegramService extends ImageStorageService {
       return cached.info;
     }
 
-    const url = `https://api.telegram.org/bot${token}/getMe`;
-    const response = await fetch(
-      url,
-      buildFetchInitFor(url, {
-        signal: AbortSignal.timeout(this.timeout)
-      } as RequestInit)
-    );
-    if (!response.ok) {
-      const status = response.status;
-      const body = await response.text().catch(() => '');
-      if (status === 401 || status === 403) {
+    const inflight = this.inflightBotInfo.get(token);
+    if (inflight) {
+      return inflight;
+    }
+
+    const task = (async () => {
+      const url = `https://api.telegram.org/bot${token}/getMe`;
+      const response = await fetch(
+        url,
+        buildFetchInitFor(url, {
+          signal: AbortSignal.timeout(this.timeout)
+        } as RequestInit)
+      );
+      if (!response.ok) {
+        const status = response.status;
+        const body = await response.text().catch(() => '');
+        if (status === 401 || status === 403) {
+          throw new StorageError(
+            `获取 Bot 信息未授权/被禁止 (HTTP ${status})`,
+            StorageProvider.TELEGRAM,
+            status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+            { status, body }
+          );
+        }
         throw new StorageError(
-          `获取 Bot 信息未授权/被禁止 (HTTP ${status})`,
+          `获取 Bot 信息失败 (HTTP ${status})`,
           StorageProvider.TELEGRAM,
-          status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN',
+          'TELEGRAM_HTTP_ERROR',
           { status, body }
         );
       }
-      throw new StorageError(
-        `获取 Bot 信息失败 (HTTP ${status})`,
-        StorageProvider.TELEGRAM,
-        'TELEGRAM_HTTP_ERROR',
-        { status, body }
-      );
-    }
-    const result = await response.json();
-    if (!result.ok) {
-      const desc: string = result.description || '';
-      const lower = desc.toLowerCase?.() || '';
-      if (lower.includes('unauthorized') || lower.includes('forbidden')) {
+      const result = await response.json();
+      if (!result.ok) {
+        const desc: string = result.description || '';
+        const lower = desc.toLowerCase?.() || '';
+        if (lower.includes('unauthorized') || lower.includes('forbidden')) {
+          throw new StorageError(
+            `获取 Bot 信息鉴权失败: ${desc}`,
+            StorageProvider.TELEGRAM,
+            'UNAUTHORIZED',
+            { description: desc }
+          );
+        }
         throw new StorageError(
-          `获取 Bot 信息鉴权失败: ${desc}`,
+          `获取 Bot 信息失败: ${desc}`,
           StorageProvider.TELEGRAM,
-          'UNAUTHORIZED',
+          'TELEGRAM_API_ERROR',
           { description: desc }
         );
       }
-      throw new StorageError(
-        `获取 Bot 信息失败: ${desc}`,
-        StorageProvider.TELEGRAM,
-        'TELEGRAM_API_ERROR',
-        { description: desc }
-      );
-    }
-    const info = result.result;
-    this.botInfoCache.set(token, { expiresAt: Date.now() + this.botInfoCacheTtl, info });
-    return info;
+      const info = result.result;
+      this.botInfoCache.set(token, { expiresAt: Date.now() + this.botInfoCacheTtl, info });
+      return info;
+    })().finally(() => {
+      this.inflightBotInfo.delete(token);
+    });
+
+    this.inflightBotInfo.set(token, task);
+    return task;
   }
 
   /**
-   * 获取文件路径（带重试）
+   * 获取文件路径（带重试与 429 retry_after 支持）
    */
   private async getFilePath(token: string, fileId: string, attempt = 0): Promise<string> {
-    const url = `https://api.telegram.org/bot${token}/getFile?file_id=${fileId}`;
+    const url = `https://api.telegram.org/bot${token}/getFile?file_id=${encodeURIComponent(fileId)}`;
     try {
       const response = await fetch(
         url,
@@ -446,6 +465,24 @@ export class TelegramService extends ImageStorageService {
       if (!response.ok) {
         const status = response.status;
         const body = await response.text().catch(() => '');
+        let retryAfterMs: number | undefined;
+        let description: string | undefined;
+        try {
+          const parsed = JSON.parse(body);
+          description = parsed?.description;
+          if (typeof parsed?.parameters?.retry_after === 'number' && parsed.parameters.retry_after > 0) {
+            retryAfterMs = Math.min(parsed.parameters.retry_after * 1000, 15_000);
+          }
+        } catch {
+          // non-JSON body
+        }
+        if (!retryAfterMs) {
+          const headerVal = response.headers?.get?.('retry-after');
+          const headerSec = headerVal ? Number(headerVal) : NaN;
+          if (Number.isFinite(headerSec) && headerSec > 0) {
+            retryAfterMs = Math.min(headerSec * 1000, 15_000);
+          }
+        }
         if (status === 401 || status === 403) {
           throw new StorageError(
             `获取文件路径未授权/被禁止 (HTTP ${status})`,
@@ -458,7 +495,7 @@ export class TelegramService extends ImageStorageService {
           `获取文件路径失败 (HTTP ${status})`,
           StorageProvider.TELEGRAM,
           'TELEGRAM_HTTP_ERROR',
-          { status, body }
+          { status, body, description, retryAfterMs }
         );
       }
       const result: TelegramFileResponse = await response.json();
@@ -492,7 +529,11 @@ export class TelegramService extends ImageStorageService {
           );
 
       if (this.shouldRetry(error) && attempt + 1 < this.filePathRetryLimit) {
-        await this.delay((attempt + 1) * this.retryDelayBase);
+        const waitMs =
+          typeof error.details?.retryAfterMs === 'number'
+            ? error.details.retryAfterMs
+            : (attempt + 1) * this.retryDelayBase;
+        await this.delay(waitMs);
         return this.getFilePath(token, fileId, attempt + 1);
       }
 
@@ -505,7 +546,11 @@ export class TelegramService extends ImageStorageService {
     if (status === 429 || (typeof status === 'number' && status >= 500)) {
       return true;
     }
-    return error.code === 'TELEGRAM_NETWORK_ERROR' || error.message.includes('timeout');
+    const desc = String(error.details?.description || error.details?.body || error.message || '').toLowerCase();
+    if (desc.includes('temporarily unavailable')) {
+      return true;
+    }
+    return error.code === 'TELEGRAM_NETWORK_ERROR' || desc.includes('timeout') || desc.includes('aborted');
   }
 
   private async resolveFilePaths(
@@ -686,7 +731,7 @@ export class TelegramService extends ImageStorageService {
     return {
       totalUploads: this.stats.totalUploads,
       successRate: this.stats.totalUploads > 0
-        ? this.stats.successCount / this.stats.totalUploads
+        ? (this.stats.successCount / this.stats.totalUploads) * 100
         : 0,
       averageResponseTime: this.stats.successCount > 0
         ? this.stats.totalResponseTime / this.stats.successCount

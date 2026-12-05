@@ -11,6 +11,7 @@ import { logger } from '@/lib/logger';
 import { AppError, ErrorType } from '@/types/errors';
 import { Image } from '@/types/models';
 import { applyProxyToImageUrl } from '@/lib/image-utils';
+import { redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
 import {
   ImageUploadRequestSchema,
   FileValidationSchema
@@ -155,7 +156,7 @@ async function uploadToProvider(request: NextRequest): Promise<Response> {
     logger.info('指定图床上传成功', {
       imageId: savedImage.id,
       provider,
-      url: uploadResult.url
+      url: redactTelegramBotTokenInUrl(uploadResult.url)
     });
 
     const parsedTags = (() => {

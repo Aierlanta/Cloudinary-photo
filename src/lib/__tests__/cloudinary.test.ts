@@ -54,7 +54,12 @@ describe('CloudinaryService', () => {
   });
 
   describe('配置', () => {
-    it('应该正确配置Cloudinary', () => {
+    it('应该在首次操作时懒加载配置Cloudinary（getInstance 不急切触发配置）', () => {
+      expect(cloudinary.config).not.toHaveBeenCalled();
+
+      (cloudinary.url as jest.Mock).mockReturnValue('https://test.com/image.jpg');
+      service.getImageUrl('test-id');
+
       expect(cloudinary.config).toHaveBeenCalledWith({
         cloud_name: 'test-cloud',
         api_key: 'test-key',
@@ -63,13 +68,15 @@ describe('CloudinaryService', () => {
       });
     });
 
-    it('缺少环境变量时应该抛出错误', () => {
+    it('缺少环境变量时 getInstance 不应崩溃，首次使用时应抛出错误', () => {
       // 重置单例
       (CloudinaryService as any).instance = undefined;
       delete process.env.CLOUDINARY_CLOUD_NAME;
-      
+
+      const lazyService = CloudinaryService.getInstance();
+      expect(lazyService).toBeInstanceOf(CloudinaryService);
       expect(() => {
-        CloudinaryService.getInstance();
+        lazyService.getImageUrl('test-id');
       }).toThrow(CloudinaryError);
     });
   });

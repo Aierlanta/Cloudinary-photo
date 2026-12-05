@@ -5,15 +5,16 @@ import { logger } from '@/lib/logger';
 import { AppError, ErrorType } from '@/types/errors';
 import { convertTgStateToProxyUrl } from '@/lib/image-utils';
 import {
-  adjustImageTransparency,
   parseTransparencyParams,
-  convertImageOutput,
-  OutputFormat,
-  resizeImage,
+  transformImagePipeline,
   ResizeFit
 } from '@/lib/image-processor';
-import { buildFetchInitFor, redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
-import { buildTelegramProxyPath, fetchTelegramImage, parseTelegramProxyUrl } from '@/lib/telegram-image-fetch';
+import { toZeroCopyUint8Array } from '@/lib/telegram-image-fetch';
+import {
+  downloadImageWithCandidates as sharedDownloadImageWithCandidates,
+  getMimeTypeFromUrl,
+  isCloudinaryUrl
+} from '@/lib/image-download';
 import {
   getCloudinaryManagedFormat,
   type ManagedResponseEndpoint,
@@ -29,58 +30,7 @@ import {
   type ResponseOutputVariant
 } from '@/lib/response-cache';
 
-const cloudinaryService = CloudinaryService.getInstance();
-
-const MIME_TO_FORMAT: Record<string, OutputFormat> = {
-  'image/jpeg': 'jpeg',
-  'image/png': 'png',
-  'image/webp': 'webp',
-  'image/gif': 'gif'
-};
 const MAX_RESIZE_DIMENSION = 3000;
-
-function isCloudinaryUrl(urlStr: string): boolean {
-  try {
-    const { hostname } = new URL(urlStr);
-    if (hostname === 'res.cloudinary.com') {
-      return true;
-    }
-    if (/^res-[1-5]\.cloudinary\.com$/i.test(hostname)) {
-      return true;
-    }
-    const customHosts = (process.env.CLOUDINARY_ALLOWED_HOSTS || '')
-      .split(',')
-      .map((h) => h.trim().toLowerCase())
-      .filter(Boolean);
-    return customHosts.includes(hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function getMimeTypeFromUrl(url: string): string {
-  const extension = url.split('.').pop()?.toLowerCase();
-  switch (extension) {
-    case 'jpg':
-    case 'jpeg':
-      return 'image/jpeg';
-    case 'png':
-      return 'image/png';
-    case 'gif':
-      return 'image/gif';
-    case 'webp':
-      return 'image/webp';
-    case 'svg':
-      return 'image/svg+xml';
-    case 'bmp':
-      return 'image/bmp';
-    case 'tiff':
-    case 'tif':
-      return 'image/tiff';
-    default:
-      return 'image/jpeg';
-  }
-}
 
 function parseDimension(raw?: string, name?: string): number | undefined {
   if (typeof raw === 'undefined') return undefined;
@@ -125,174 +75,21 @@ function buildManagedCacheControl(image: any, requestPath: string): string {
   return 'public, max-age=300, s-maxage=900, stale-while-revalidate=86400';
 }
 
-class HttpStatusError extends Error {
-  status: number;
-  statusText: string;
-  url: string;
-
-  constructor(status: number, statusText: string, url: string) {
-    super(`HTTP ${status}: ${statusText}`);
-    this.status = status;
-    this.statusText = statusText;
-    this.url = url;
-  }
-}
-
-interface DownloadCandidate {
-  url: string;
-  reason: string;
-}
-
-function normalizeMimeType(mimeType: string | null | undefined, fallback: string): string {
-  if (mimeType && mimeType.toLowerCase().startsWith('image/')) {
-    return mimeType;
-  }
-  return fallback;
-}
-
-function parseTelegramBotId(image: any): string | undefined {
-  if (image.storageMetadata) {
-    try {
-      const meta = JSON.parse(image.storageMetadata);
-      if (meta?.telegramBotId) return String(meta.telegramBotId);
-    } catch {
-      // ignore
-    }
-  }
-  if (image.telegramBotToken) {
-    const prefix = image.telegramBotToken.split(':')[0];
-    if (/^\d+$/.test(prefix)) return prefix;
-  }
-  return undefined;
-}
-
-function buildDownloadCandidates(image: any, request: NextRequest, imageUrl: string): DownloadCandidate[] {
-  const candidates: DownloadCandidate[] = [];
-  const botId = parseTelegramBotId(image);
-
-  if (image.telegramFileId) {
-    // 站内代理路径，下载时直接调用 fetchTelegramImage，不走 HTTP 自调用
-    candidates.push({
-      url: buildTelegramProxyPath({ fileId: image.telegramFileId, botId, filePath: image.telegramFilePath }),
-      reason: 'telegram-file-id'
-    });
-  }
-
-  if (image.telegramFilePath && image.telegramBotToken) {
-    candidates.push({
-      url: `https://api.telegram.org/file/bot${image.telegramBotToken}/${image.telegramFilePath}`,
-      reason: 'telegram-direct-path'
-    });
-  }
-
-  candidates.push({ url: imageUrl, reason: 'resolved-url' });
-
-  const seen = new Set<string>();
-  return candidates.filter((candidate) => {
-    if (seen.has(candidate.url)) return false;
-    seen.add(candidate.url);
-    return true;
-  });
-}
-
-async function downloadFromCandidate(
-  candidate: DownloadCandidate,
-  baseMimeType: string
-): Promise<{ buffer: Buffer; mimeType: string; usedUrl: string; reason: string }> {
-  // 指向站内 /api/telegram/image 的地址直接在本进程取图
-  const telegramParams = parseTelegramProxyUrl(candidate.url);
-  if (telegramParams) {
-    const result = await fetchTelegramImage(telegramParams);
-    if (!result.ok) {
-      throw new HttpStatusError(result.status, String(result.body.error ?? ''), candidate.url);
-    }
-    return {
-      buffer: Buffer.from(result.buffer),
-      mimeType: normalizeMimeType(result.contentType, baseMimeType),
-      usedUrl: candidate.url,
-      reason: candidate.reason
-    };
-  }
-
-  const response = await fetch(candidate.url, buildFetchInitFor(candidate.url, { cache: 'no-store' } as RequestInit));
-  if (!response.ok) {
-    throw new HttpStatusError(response.status, response.statusText, candidate.url);
-  }
-  const arrayBuffer = await response.arrayBuffer();
-  return {
-    buffer: Buffer.from(arrayBuffer),
-    mimeType: normalizeMimeType(response.headers.get('content-type'), baseMimeType),
-    usedUrl: candidate.url,
-    reason: candidate.reason
-  };
-}
-
 async function downloadImageWithCandidates(
   image: any,
   request: NextRequest,
   imageUrl: string,
   baseMimeType: string
 ): Promise<{ buffer: Buffer; mimeType: string; usedUrl: string; reason: string }> {
-  const candidates = buildDownloadCandidates(image, request, imageUrl);
-  let lastStatus: number | undefined;
-  let lastUrl: string | undefined;
-  let lastError: unknown;
-
-  for (const candidate of candidates) {
-    try {
-      return await downloadFromCandidate(candidate, baseMimeType);
-    } catch (error) {
-      lastError = error;
-      if (error instanceof HttpStatusError) {
-        lastStatus = error.status;
-        lastUrl = error.url;
-        logger.warn('随机响应图片下载失败', {
-          type: 'api_random_response_download',
-          status: error.status,
-          statusText: error.statusText,
-          url: redactTelegramBotTokenInUrl(error.url),
-          reason: candidate.reason
-        });
-      } else {
-        logger.warn('随机响应图片下载异常', {
-          type: 'api_random_response_download',
-          error: redactTelegramBotTokenInUrl(error instanceof Error ? error.message : String(error)),
-          url: redactTelegramBotTokenInUrl(candidate.url),
-          reason: candidate.reason
-        });
-      }
-    }
-  }
-
-  if (lastStatus === 404 || lastStatus === 410) {
-    const safeUrl = lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : 'unknown';
-    throw new AppError(
-      ErrorType.NOT_FOUND,
-      `源图返回 ${lastStatus} (${safeUrl})`,
-      404,
-      { url: safeUrl, status: lastStatus }
-    );
-  }
-
-  if (lastStatus && lastStatus >= 500) {
-    throw new AppError(
-      ErrorType.EXTERNAL_SERVICE_ERROR,
-      `源图服务错误 (${lastStatus})`,
-      502,
-      { url: lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : lastUrl, status: lastStatus }
-    );
-  }
-
-  throw new AppError(
-    ErrorType.INTERNAL_ERROR,
-    '下载图片失败',
-    500,
-    {
-      url: lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : lastUrl,
-      status: lastStatus,
-      error: redactTelegramBotTokenInUrl(lastError instanceof Error ? lastError.message : String(lastError ?? ''))
-    }
-  );
+  return sharedDownloadImageWithCandidates(image, {
+    request,
+    resolvedUrl: imageUrl,
+    baseMimeType,
+    allowCloudinaryDirect: false,
+    logType: 'api_random_response_download',
+    logPrefix: '随机响应图片下载',
+    notFoundIncludesStatus: true
+  });
 }
 
 export async function serveRandomResponse(
@@ -403,7 +200,7 @@ export async function serveRandomResponse(
       cache: 'final-hit'
     });
 
-    const response = new NextResponse(new Uint8Array(cached.buffer), {
+    const response = new NextResponse(toZeroCopyUint8Array(cached.buffer), {
       status: 200,
       headers: {
         'Content-Type': cached.mimeType,
@@ -469,7 +266,7 @@ export async function serveRandomResponse(
       }
 
       imageBuffer = await metrics.time('origin.cloudinary_transform', async () => (
-        cloudinaryService.downloadImage(image.publicId, [transformation])
+        CloudinaryService.getInstance().downloadImage(image.publicId, [transformation])
       ));
       finalMimeType = requestedFormat
         ? (requestedFormat === 'jpeg' ? 'image/jpeg' : 'image/webp')
@@ -489,7 +286,7 @@ export async function serveRandomResponse(
   } else if (isCloudinaryUrl(imageUrl)) {
     try {
       imageBuffer = await metrics.time('origin.cloudinary_download', async () => (
-        cloudinaryService.downloadImage(image.publicId)
+        CloudinaryService.getInstance().downloadImage(image.publicId)
       ));
     } catch (error) {
       logger.warn('Cloudinary下载失败，使用URL回退获取', {
@@ -511,40 +308,25 @@ export async function serveRandomResponse(
   }
 
   let finalBuffer = imageBuffer;
-  if (transparencyOptions) {
-    const processed = await metrics.time('transform.transparency', async () => (
-      adjustImageTransparency(imageBuffer, transparencyOptions)
+  const needsPipeline =
+    Boolean(transparencyOptions) ||
+    (!usedCloudinaryNativeTransform &&
+      Boolean(targetWidth || targetHeight || requestedFormat || typeof requestedQuality !== 'undefined'));
+
+  if (needsPipeline) {
+    const processed = await metrics.time('transform.pipeline', async () => (
+      transformImagePipeline(imageBuffer, {
+        transparency: transparencyOptions,
+        width: usedCloudinaryNativeTransform ? undefined : targetWidth,
+        height: usedCloudinaryNativeTransform ? undefined : targetHeight,
+        fit: usedCloudinaryNativeTransform ? undefined : resizeFit,
+        format: usedCloudinaryNativeTransform ? undefined : requestedFormat,
+        quality: usedCloudinaryNativeTransform ? undefined : requestedQuality,
+        fallbackMimeType: finalMimeType
+      })
     ));
     finalBuffer = processed.buffer;
     finalMimeType = processed.mimeType;
-  }
-
-  if ((targetWidth || targetHeight) && !usedCloudinaryNativeTransform) {
-    const resized = await metrics.time('transform.resize', async () => (
-      resizeImage(finalBuffer, {
-        width: targetWidth,
-        height: targetHeight,
-        fit: resizeFit
-      })
-    ));
-    finalBuffer = resized.buffer;
-    finalMimeType = resized.mimeType ?? finalMimeType;
-  }
-
-  const needsFormatConversion =
-    !usedCloudinaryNativeTransform &&
-    (requestedFormat || typeof requestedQuality !== 'undefined');
-  if (needsFormatConversion) {
-    const fallbackFormat = MIME_TO_FORMAT[finalMimeType] || 'jpeg';
-    const targetFormat = requestedFormat ?? fallbackFormat;
-    const converted = await metrics.time('transform.output', async () => (
-      convertImageOutput(finalBuffer, {
-        format: targetFormat,
-        quality: requestedQuality
-      })
-    ));
-    finalBuffer = converted.buffer;
-    finalMimeType = converted.mimeType;
   }
 
   const size = finalBuffer.length;
@@ -572,7 +354,7 @@ export async function serveRandomResponse(
     outputQuality: requestedQuality ?? 'original'
   });
 
-  const response = new NextResponse(new Uint8Array(finalBuffer), {
+  const response = new NextResponse(toZeroCopyUint8Array(finalBuffer), {
     status: 200,
     headers: {
       'Content-Type': finalMimeType,

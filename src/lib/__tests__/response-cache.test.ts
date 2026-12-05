@@ -162,6 +162,30 @@ describe('response-cache', () => {
     expect(cache.get('c', 103)).toBeTruthy();
   });
 
+  it('随机预取队列超过总字节上限或单条上限时会淘汰旧项或拒绝缓存', () => {
+    const cache = new RandomPrefetchQueueCache({
+      perKey: 2,
+      maxKeys: 8,
+      maxBytes: 10,
+      maxEntryBytes: 6
+    });
+
+    expect(cache.enqueue('oversize', cacheItem('big', 7), 1_000, 100)).toBe(false);
+    expect(cache.stats(100).bytes).toBe(0);
+
+    expect(cache.enqueue('k1', cacheItem('a', 5), 1_000, 100)).toBe(true);
+    expect(cache.enqueue('k2', cacheItem('b', 5), 1_000, 101)).toBe(true);
+    expect(cache.stats(101).bytes).toBe(10);
+
+    // 写入第 3 项 (5 bytes) 触发字节上限淘汰 k1
+    expect(cache.enqueue('k3', cacheItem('c', 5), 1_000, 102)).toBe(true);
+    expect(cache.stats(102).bytes).toBeLessThanOrEqual(10);
+    expect(cache.take('k1', 102)).toBeUndefined();
+    expect(cache.take('k2', 102)?.imageId).toBe('b');
+    expect(cache.take('k3', 102)?.imageId).toBe('c');
+    expect(cache.stats(102).bytes).toBe(0);
+  });
+
   it('最终响应缓存超过总内存预算或单项大小时会淘汰或拒绝缓存', () => {
     const cache = new FinalResponseCache({
       ttlMs: 10_000,

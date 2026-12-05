@@ -5,22 +5,25 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { databaseService } from '@/lib/database';
-import { CloudinaryService } from '@/lib/cloudinary';
 import { withSecurity } from '@/lib/security';
 import { withErrorHandler } from '@/lib/error-handler';
 import { logger } from '@/lib/logger';
 import { AppError, ErrorType } from '@/types/errors';
 import {
-  adjustImageTransparency,
   parseTransparencyParams,
-  convertImageOutput,
-  resizeImage,
+  transformImagePipeline,
   type ResizeFit,
   type TransparencyOptions
 } from '@/lib/image-processor';
-import { convertTgStateToProxyUrl } from '@/lib/image-utils';
-import { buildFetchInitFor, redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
-import { buildTelegramProxyPath, fetchTelegramImage, parseTelegramProxyUrl } from '@/lib/telegram-image-fetch';
+import { redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
+import {
+  DEFAULT_IMAGE_FETCH_TIMEOUT_MS,
+  bufferToZeroCopyStream,
+  createTimeoutSignal,
+  downloadImageWithCandidates,
+  getMimeTypeFromUrl,
+  normalizeMimeType
+} from '@/lib/image-download';
 import type { Image } from '@/types/models';
 import { validateManagedResponseParams } from '@/lib/response-params';
 import {
@@ -49,7 +52,6 @@ import { buildEffectiveExcludedNodeProviders } from '@/lib/swarm-cloudinary-usag
 
 // 强制动态渲染
 export const dynamic = 'force-dynamic'
-const cloudinaryService = CloudinaryService.getInstance();
 const MAX_RESIZE_DIMENSION = 3000;
 
 interface ResponseResizeOptions {
@@ -122,43 +124,6 @@ function hasOutputTransform(options: ResponseProcessingOptions): boolean {
   );
 }
 
-/**
- * 判断是否 Cloudinary 资源 URL
- * 支持：
- * - 标准域名：res.cloudinary.com
- * - 分片域名：res-1.cloudinary.com 到 res-5.cloudinary.com
- * - 自定义域名：通过 CLOUDINARY_ALLOWED_HOSTS 环境变量配置（逗号分隔）
- */
-function isCloudinaryUrl(urlStr: string): boolean {
-  try {
-    const { hostname } = new URL(urlStr);
-
-    // 标准 Cloudinary 域名
-    if (hostname === 'res.cloudinary.com') {
-      return true;
-    }
-
-    // Cloudinary 分片域名（res-1 到 res-5）
-    if (/^res-[1-5]\.cloudinary\.com$/i.test(hostname)) {
-      return true;
-    }
-
-    // 自定义域名白名单（可选）
-    const customHosts = (process.env.CLOUDINARY_ALLOWED_HOSTS || '')
-      .split(',')
-      .map(h => h.trim().toLowerCase())
-      .filter(Boolean);
-
-    if (customHosts.length > 0 && customHosts.includes(hostname.toLowerCase())) {
-      return true;
-    }
-
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 function copyOwnerResponseHeaders(ownerHeaders: Headers): Headers {
   const headers = new Headers();
   [
@@ -193,7 +158,8 @@ async function proxyRemoteOwnerResponse(
   try {
     const ownerResponse = await fetch(remoteResolve.url, {
       cache: 'no-store',
-      redirect: 'follow'
+      redirect: 'follow',
+      signal: createTimeoutSignal(DEFAULT_IMAGE_FETCH_TIMEOUT_MS)
     });
     const headers = copyOwnerResponseHeaders(ownerResponse.headers);
     headers.set('X-Image-Id', image.id);
@@ -226,247 +192,40 @@ async function proxyRemoteOwnerResponse(
   }
 }
 
-class HttpStatusError extends Error {
-  status: number;
-  statusText: string;
-  url: string;
-
-  constructor(status: number, statusText: string, url: string) {
-    super(`HTTP ${status}: ${statusText}`);
-    this.status = status;
-    this.statusText = statusText;
-    this.url = url;
-  }
-}
-
-interface DownloadCandidate {
-  url: string;
-  reason: string;
-  preferCloudinary?: boolean;
-}
-
-function parseTelegramBotId(image: Image): string | undefined {
-  if (image.storageMetadata) {
-    try {
-      const meta = JSON.parse(image.storageMetadata);
-      if (meta?.telegramBotId) {
-        return String(meta.telegramBotId);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (image.telegramBotToken) {
-    const prefix = image.telegramBotToken.split(':')[0];
-    if (/^\d+$/.test(prefix)) {
-      return prefix;
-    }
-  }
-  return undefined;
-}
-
-function buildDownloadCandidates(image: Image, request?: NextRequest): DownloadCandidate[] {
-  const candidates: DownloadCandidate[] = [];
-  const botId = parseTelegramBotId(image);
-
-  if (image.telegramFileId) {
-    // 站内代理路径，下载时直接调用 fetchTelegramImage，不走 HTTP 自调用
-    candidates.push({
-      url: buildTelegramProxyPath({ fileId: image.telegramFileId, botId, filePath: image.telegramFilePath }),
-      reason: 'telegram-file-id'
-    });
-  }
-
-  if (image.telegramFilePath && image.telegramBotToken) {
-    const direct = `https://api.telegram.org/file/bot${image.telegramBotToken}/${image.telegramFilePath}`;
-    candidates.push({ url: direct, reason: 'telegram-direct-path' });
-  }
-
-  let secureUrl = image.url.replace(/^http:/, 'https:');
-  secureUrl = convertTgStateToProxyUrl(secureUrl);
-  try {
-    const urlObj = new URL(secureUrl, request?.url ?? 'http://localhost');
-    if (urlObj.pathname.startsWith('/api/telegram/image')) {
-      if (image.telegramFilePath && !urlObj.searchParams.get('file_path')) {
-        urlObj.searchParams.set('file_path', image.telegramFilePath);
-      }
-      if (botId && !urlObj.searchParams.get('bot_id')) {
-        urlObj.searchParams.set('bot_id', botId);
-      }
-    }
-    secureUrl = urlObj.toString();
-  } catch {
-    // ignore
-  }
-
-  candidates.push({
-    url: secureUrl,
-    reason: 'stored-url',
-    preferCloudinary: isCloudinaryUrl(secureUrl)
-  });
-
-  // 去重（按URL）
-  const seen = new Set<string>();
-  return candidates.filter(c => {
-    if (seen.has(c.url)) return false;
-    seen.add(c.url);
-    return true;
-  });
-}
-
-async function downloadFromCandidate(
-  candidate: DownloadCandidate,
-  image: Image,
-  baseMimeType: string
-): Promise<{ buffer: Buffer; mimeType: string; usedUrl: string; reason: string }> {
-  // 指向站内 /api/telegram/image 的地址直接在本进程取图
-  const telegramParams = parseTelegramProxyUrl(candidate.url);
-  if (telegramParams) {
-    const result = await fetchTelegramImage(telegramParams);
-    if (!result.ok) {
-      throw new HttpStatusError(result.status, String(result.body.error ?? ''), candidate.url);
-    }
-    return {
-      buffer: Buffer.from(result.buffer),
-      mimeType: normalizeMimeType(result.contentType, baseMimeType),
-      usedUrl: candidate.url,
-      reason: candidate.reason
-    };
-  }
-
-  // Cloudinary 优先（可回退到 fetch）
-  if (candidate.preferCloudinary || isCloudinaryUrl(candidate.url)) {
-    try {
-      const buf = await cloudinaryService.downloadImage(image.publicId);
-      return { buffer: buf, mimeType: baseMimeType, usedUrl: candidate.url, reason: candidate.reason };
-    } catch (err) {
-      logger.warn('Cloudinary下载失败，使用URL回退获取', {
-        type: 'api_download_fallback',
-        error: err instanceof Error ? redactTelegramBotTokenInUrl(err.message) : 'unknown',
-        url: redactTelegramBotTokenInUrl(candidate.url)
-      });
-    }
-  }
-
-  const resp = await fetch(candidate.url, buildFetchInitFor(candidate.url, { cache: 'no-store' } as RequestInit));
-  if (!resp.ok) {
-    throw new HttpStatusError(resp.status, resp.statusText, candidate.url);
-  }
-  const ab = await resp.arrayBuffer();
-  const buffer = Buffer.from(ab);
-  const mimeType = normalizeMimeType(resp.headers.get('content-type'), baseMimeType);
-  return { buffer, mimeType, usedUrl: candidate.url, reason: candidate.reason };
-}
-
-async function downloadImageWithCandidates(
-  image: Image,
-  request: NextRequest | undefined,
-  baseMimeType: string
-): Promise<{ buffer: Buffer; mimeType: string; usedUrl: string; reason: string }> {
-  const candidates = buildDownloadCandidates(image, request);
-  let lastStatus: number | undefined;
-  let lastUrl: string | undefined;
-  let lastError: any;
-
-  for (const candidate of candidates) {
-    try {
-      return await downloadFromCandidate(candidate, image, baseMimeType);
-    } catch (err) {
-      lastError = err;
-      if (err instanceof HttpStatusError) {
-        lastStatus = err.status;
-        lastUrl = err.url;
-        logger.warn('图片下载失败', {
-          type: 'api_download',
-          status: err.status,
-          statusText: err.statusText,
-          url: redactTelegramBotTokenInUrl(err.url),
-          reason: candidate.reason
-        });
-      } else {
-        logger.warn('图片下载异常', {
-          type: 'api_download',
-          error: redactTelegramBotTokenInUrl(err instanceof Error ? err.message : String(err)),
-          url: redactTelegramBotTokenInUrl(candidate.url),
-          reason: candidate.reason
-        });
-      }
-    }
-  }
-
-  if (lastStatus === 404 || lastStatus === 410) {
-    const safeUrl = lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : (lastUrl ?? 'unknown');
-    throw new AppError(
-      ErrorType.NOT_FOUND,
-      `源图返回 404 (${safeUrl})`,
-      404,
-      { url: lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : lastUrl, status: lastStatus }
-    );
-  }
-
-  if (lastStatus && lastStatus >= 500) {
-    throw new AppError(
-      ErrorType.EXTERNAL_SERVICE_ERROR,
-      `源图服务错误 (${lastStatus})`,
-      502,
-      { url: lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : lastUrl, status: lastStatus }
-    );
-  }
-
-  throw new AppError(
-    ErrorType.INTERNAL_ERROR,
-    '下载图片失败',
-    500,
-    {
-      url: lastUrl ? redactTelegramBotTokenInUrl(lastUrl) : lastUrl,
-      status: lastStatus,
-      error: redactTelegramBotTokenInUrl(lastError instanceof Error ? lastError.message : String(lastError ?? ''))
-    }
-  );
-}
-
 async function buildFinalResponsePayload(
   image: Image,
   request: NextRequest | undefined,
   options: ResponseProcessingOptions
 ): Promise<CachedImageResponse & { via: string; usedUrl: string }> {
   const baseMimeType = getMimeTypeFromUrl(image.url);
-  const downloaded = await downloadImageWithCandidates(image, request, baseMimeType);
+  const downloaded = await downloadImageWithCandidates(image, {
+    request,
+    baseMimeType,
+    allowCloudinaryDirect: true,
+    logType: 'api_download',
+    logPrefix: '图片下载'
+  });
 
-  let finalBuffer = downloaded.buffer;
-  let finalMimeType = downloaded.mimeType;
+  const needsManagedConversion = Boolean(options.requestedFormat || typeof options.requestedQuality !== 'undefined');
+  const fallbackFormat =
+    needsManagedConversion && !options.requestedFormat
+      ? (normalizeMimeType(downloaded.mimeType, 'image/jpeg').includes('webp') ? 'webp' : 'jpeg')
+      : options.requestedFormat;
 
-  if (options.transparencyOptions) {
-    const processed = await adjustImageTransparency(finalBuffer, options.transparencyOptions);
-    finalBuffer = processed.buffer;
-    finalMimeType = processed.mimeType;
-  }
-
-  if (options.resizeOptions.width || options.resizeOptions.height) {
-    const resized = await resizeImage(finalBuffer, {
-      width: options.resizeOptions.width,
-      height: options.resizeOptions.height,
-      fit: options.resizeOptions.fit
-    });
-    finalBuffer = resized.buffer;
-    finalMimeType = resized.mimeType ?? finalMimeType;
-  }
-
-  const needsManagedConversion = options.requestedFormat || typeof options.requestedQuality !== 'undefined';
-  if (needsManagedConversion) {
-    const converted = await convertImageOutput(finalBuffer, {
-      format: options.requestedFormat ?? (normalizeMimeType(finalMimeType, 'image/jpeg').includes('webp') ? 'webp' : 'jpeg'),
-      quality: options.requestedQuality
-    });
-    finalBuffer = converted.buffer;
-    finalMimeType = converted.mimeType;
-  }
+  const processed = await transformImagePipeline(downloaded.buffer, {
+    transparency: options.transparencyOptions,
+    width: options.resizeOptions.width,
+    height: options.resizeOptions.height,
+    fit: options.resizeOptions.fit,
+    format: fallbackFormat,
+    quality: options.requestedQuality,
+    fallbackMimeType: downloaded.mimeType
+  });
 
   return {
-    buffer: finalBuffer,
-    mimeType: finalMimeType,
-    size: finalBuffer.length,
+    buffer: processed.buffer,
+    mimeType: processed.mimeType,
+    size: processed.buffer.length,
     imageId: image.id,
     publicId: image.publicId,
     ownerNodeId: image.ownerNodeId,
@@ -818,7 +577,7 @@ async function getImageResponse(request: NextRequest): Promise<Response> {
         excludeNodeProviders
       ).catch(() => {});
 
-      return new NextResponse(bufferToStream(prefetched.buffer), {
+      return new NextResponse(bufferToZeroCopyStream(prefetched.buffer), {
         status: 200,
         headers: {
           'Content-Type': prefetched.mimeType,
@@ -902,7 +661,7 @@ async function getImageResponse(request: NextRequest): Promise<Response> {
     ).catch(() => {});
 
     // 返回缓冲响应
-    return new NextResponse(bufferToStream(payload.buffer), {
+    return new NextResponse(bufferToZeroCopyStream(payload.buffer), {
       status: 200,
       headers: {
         'Content-Type': payload.mimeType,
@@ -939,41 +698,6 @@ function getClientIP(request: NextRequest): string {
   return realIP || 'unknown';
 }
 
-/**
- * 从URL推断MIME类型
- */
-function getMimeTypeFromUrl(url: string): string {
-  const extension = url.split('.').pop()?.toLowerCase();
-
-  switch (extension) {
-    case 'jpg':
-    case 'jpeg':
-      return 'image/jpeg';
-    case 'png':
-      return 'image/png';
-    case 'gif':
-      return 'image/gif';
-    case 'webp':
-      return 'image/webp';
-    case 'svg':
-      return 'image/svg+xml';
-    case 'bmp':
-      return 'image/bmp';
-    case 'tiff':
-    case 'tif':
-      return 'image/tiff';
-    default:
-      return 'image/jpeg'; // 默认为JPEG
-  }
-}
-
-function normalizeMimeType(mimeType: string | null | undefined, fallback: string): string {
-  if (mimeType && mimeType.toLowerCase().startsWith('image/')) {
-    return mimeType;
-  }
-  return fallback;
-}
-
 function getExtensionFromMime(mimeType: string): string {
   if (!mimeType) return 'jpg';
   const lower = mimeType.toLowerCase();
@@ -990,15 +714,6 @@ function getExtensionFromMime(mimeType: string): string {
 function buildFilename(imageId: string, mimeType: string): string {
   const ext = getExtensionFromMime(mimeType);
   return `${imageId}.${ext}`;
-}
-
-function bufferToStream(buffer: Buffer): ReadableStream<Uint8Array> {
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(new Uint8Array(buffer));
-      controller.close();
-    }
-  });
 }
 
 /**

@@ -33,9 +33,11 @@ const DEFAULT_RETRY_CONFIG: RetryConfig = {
   baseDelay: 1000,
   maxDelay: 10000
 };
+const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
 
 export class CloudinaryService extends ImageStorageService {
   private isConfigured: boolean = false;
+  private cloudinaryConfig: CloudinaryConfig;
   private stats: {
     totalUploads: number;
     successCount: number;
@@ -45,7 +47,7 @@ export class CloudinaryService extends ImageStorageService {
 
   constructor(config: CloudinaryConfig) {
     super(StorageProvider.CLOUDINARY, config);
-    this.configureCloudinary(config);
+    this.cloudinaryConfig = config;
     this.stats = {
       totalUploads: 0,
       successCount: 0,
@@ -104,30 +106,58 @@ export class CloudinaryService extends ImageStorageService {
         overwrite: false
       };
 
-      // 使用重试机制上传
+      // 使用重试机制上传（带超时保护）
       const result = await this.withRetry(async () => {
         return new Promise<any>((resolve, reject) => {
-          cloudinary.uploader.upload_stream(
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            fn();
+          };
+
+          const stream = cloudinary.uploader.upload_stream(
             uploadOptions,
             (error, result) => {
-              if (error) {
-                reject(new StorageError(
-                  `Cloudinary 上传失败: ${error.message}`,
-                  StorageProvider.CLOUDINARY,
-                  'UPLOAD_FAILED',
-                  { error, filename: file.name }
-                ));
-              } else if (result) {
-                resolve(result);
-              } else {
-                reject(new StorageError(
-                  'Cloudinary 上传结果为空',
-                  StorageProvider.CLOUDINARY,
-                  'EMPTY_RESULT'
-                ));
-              }
+              finish(() => {
+                if (error) {
+                  reject(new StorageError(
+                    `Cloudinary 上传失败: ${error.message}`,
+                    StorageProvider.CLOUDINARY,
+                    'UPLOAD_FAILED',
+                    { error, filename: file.name, status: (error as { http_code?: number }).http_code }
+                  ));
+                } else if (result) {
+                  resolve(result);
+                } else {
+                  reject(new StorageError(
+                    'Cloudinary 上传结果为空',
+                    StorageProvider.CLOUDINARY,
+                    'EMPTY_RESULT'
+                  ));
+                }
+              });
             }
-          ).end(buffer);
+          );
+
+          const timer = setTimeout(() => {
+            finish(() => {
+              try {
+                (stream as { destroy?: (err?: Error) => void })?.destroy?.(new Error('Cloudinary upload timeout'));
+              } catch {
+                // ignore
+              }
+              reject(new StorageError(
+                `Cloudinary 上传超时 (${DEFAULT_UPLOAD_TIMEOUT_MS}ms)`,
+                StorageProvider.CLOUDINARY,
+                'UPLOAD_TIMEOUT',
+                { filename: file.name, timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS }
+              ));
+            });
+          }, DEFAULT_UPLOAD_TIMEOUT_MS);
+
+          stream.end(buffer);
         });
       });
 
@@ -309,48 +339,60 @@ export class CloudinaryService extends ImageStorageService {
   }
 
   /**
-   * 确保已配置
+   * 确保已配置（懒初始化）
    */
   private ensureConfigured(): void {
     if (!this.isConfigured) {
-      throw new StorageError(
-        'Cloudinary 未配置，请先调用配置方法',
-        StorageProvider.CLOUDINARY,
-        'NOT_CONFIGURED'
-      );
+      this.configureCloudinary(this.cloudinaryConfig);
     }
   }
 
   /**
-   * 重试函数
+   * 重试函数（跳过不可重试的 4xx 客户端错误，并在耗尽时标记 retriesExhausted 防止外层嵌套重试）
    */
   private async withRetry<T>(
     operation: () => Promise<T>,
     config: RetryConfig = DEFAULT_RETRY_CONFIG
   ): Promise<T> {
     let lastError: Error | undefined;
-    
+    let attempts = 0;
+
     for (let attempt = 0; attempt <= config.maxRetries; attempt++) {
+      attempts = attempt;
       try {
         return await operation();
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
-        
+
+        const status = (error as StorageError)?.details?.status;
+        if (typeof status === 'number' && status >= 400 && status < 500 && status !== 429) {
+          break;
+        }
+
         if (attempt === config.maxRetries) {
           break;
         }
-        
+
         // 计算延迟时间（指数退避）
         const delay = Math.min(
           config.baseDelay * Math.pow(2, attempt),
           config.maxDelay
         );
-        
+        const actualDelay = process.env.NODE_ENV === 'test' ? Math.min(delay, 10) : delay;
+
         console.warn(`Cloudinary 操作失败，${delay}ms 后重试 (${attempt + 1}/${config.maxRetries}):`, lastError.message);
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await new Promise(resolve => setTimeout(resolve, actualDelay));
       }
     }
-    
+
+    if (lastError instanceof StorageError) {
+      lastError.details = {
+        ...(lastError.details && typeof lastError.details === 'object' ? lastError.details : {}),
+        retriesExhausted: true,
+        retryCount: attempts
+      };
+    }
+
     throw lastError;
   }
 }

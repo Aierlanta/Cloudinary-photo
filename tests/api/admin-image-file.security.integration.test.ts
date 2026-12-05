@@ -188,4 +188,51 @@ describe('/api/admin/images/[id]/file 回归测试', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(response.status).toBe(502);
   });
+
+  it('Telegram 相对代理路径图片应通过进程内 fetchTelegramImageStream 正常返回', async () => {
+    const originalTokens = process.env.TELEGRAM_BOT_TOKENS;
+    process.env.TELEGRAM_BOT_TOKENS = '555:secret_token_value';
+    try {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      mockedDatabaseService.getImage.mockResolvedValueOnce({
+        id: 'img_tg_1',
+        url: '/api/telegram/image?file_id=FID_ADMIN_1&bot_id=555',
+        title: 'tg-pic',
+        publicId: 'FID_ADMIN_1',
+        primaryProvider: 'telegram',
+        telegramFileId: 'FID_ADMIN_1',
+        storageMetadata: JSON.stringify({ telegramBotId: 555 }),
+      });
+
+      const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/bot555:secret_token_value/getFile')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: { file_id: 'FID_ADMIN_1', file_unique_id: 'u', file_size: pngBytes.length, file_path: 'documents/tg.png' }
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('/file/bot555:secret_token_value/documents/tg.png')) {
+          return new Response(pngBytes, {
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream', 'content-length': String(pngBytes.length) }
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      });
+      (global as any).fetch = fetchMock;
+
+      const request = createMockRequest('http://localhost:3000/api/admin/images/img_tg_1/file?disposition=inline');
+      const response = await GET(request, { params: { id: 'img_tg_1' } });
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('image/png');
+      expect(response.headers.get('content-disposition')).toContain('inline;');
+    } finally {
+      process.env.TELEGRAM_BOT_TOKENS = originalTokens;
+    }
+  });
 });

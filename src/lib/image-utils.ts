@@ -6,8 +6,6 @@
 /**
  * 图片接口 (扩展以支持 Telegram 字段)
  */
-const TELEGRAM_PROXY_CLIENT_ENABLED = process.env.NEXT_PUBLIC_TELEGRAM_PROXY_ENABLED === 'true';
-
 export interface ImageWithTelegram {
   url: string;
   telegramFileId?: string | null;
@@ -39,15 +37,60 @@ function resolveTelegramBotId(image: ImageWithTelegram): string | undefined {
   return undefined;
 }
 
+// 缓存解析后的环境变量 URL，避免热点路径反复 new URL()；当 env 变化时自动刷新
+let cachedTgStateBaseRaw: string | undefined;
+let cachedTgStateBaseHost: string | null = null;
+let cachedTgStateProxyRaw: string | undefined;
+let cachedTgStateProxyBasePath: string | null = null;
+
+function getTgStateBaseHostname(): string | null {
+  const raw = process.env.TGSTATE_BASE_URL;
+  if (!raw) {
+    cachedTgStateBaseRaw = undefined;
+    cachedTgStateBaseHost = null;
+    return null;
+  }
+  if (raw === cachedTgStateBaseRaw) {
+    return cachedTgStateBaseHost;
+  }
+  cachedTgStateBaseRaw = raw;
+  try {
+    cachedTgStateBaseHost = new URL(raw).hostname;
+  } catch {
+    cachedTgStateBaseHost = null;
+  }
+  return cachedTgStateBaseHost;
+}
+
+function getTgStateProxyBasePath(): string | null {
+  const raw = process.env.TGSTATE_PROXY_URL;
+  if (!raw) {
+    cachedTgStateProxyRaw = undefined;
+    cachedTgStateProxyBasePath = null;
+    return null;
+  }
+  if (raw === cachedTgStateProxyRaw) {
+    return cachedTgStateProxyBasePath;
+  }
+  cachedTgStateProxyRaw = raw;
+  try {
+    const proxyUrlObj = new URL(raw);
+    cachedTgStateProxyBasePath = `${proxyUrlObj.origin}${proxyUrlObj.pathname.replace(/\/$/, '')}`;
+  } catch (error) {
+    console.warn('转换 tgState 代理URL失败:', error);
+    cachedTgStateProxyBasePath = null;
+  }
+  return cachedTgStateProxyBasePath;
+}
+
 /**
  * 检查是否是 tgState 图片
  */
 export function isTgStateImage(url: string): boolean {
-  const tgStateBaseUrl = process.env.TGSTATE_BASE_URL;
-  if (!tgStateBaseUrl) return false;
+  const tgStateDomain = getTgStateBaseHostname();
+  if (!tgStateDomain || !url) return false;
 
   try {
-    const tgStateDomain = new URL(tgStateBaseUrl).hostname;
     const urlDomain = new URL(url).hostname;
     return urlDomain === tgStateDomain;
   } catch {
@@ -73,29 +116,25 @@ export function convertTgStateToProxyUrl(originalUrl: string): string {
   // 如果没有原始URL，直接返回
   if (!originalUrl) return originalUrl;
 
-  const proxyUrl = process.env.TGSTATE_PROXY_URL;
-  const baseUrl = process.env.TGSTATE_BASE_URL;
-
-  // 如果没配置代理URL，或者没有baseUrl，直接返回原URL
-  if (!proxyUrl || !baseUrl) {
+  const baseHost = getTgStateBaseHostname();
+  if (!baseHost) {
     return originalUrl;
   }
 
-  // 如果不是 tgState 图片，直接返回原URL
-  if (!isTgStateImage(originalUrl)) {
+  const basePath = getTgStateProxyBasePath();
+  if (!basePath) {
     return originalUrl;
   }
 
   try {
-    // 提取相对路径
+    // 仅解析一次 originalUrl，同时完成域名校验与相对路径提取
     const urlObj = new URL(originalUrl);
+    if (urlObj.hostname !== baseHost) {
+      return originalUrl;
+    }
+
     const relativePath = urlObj.pathname + urlObj.search + urlObj.hash;
-
-    // 拼接代理URL，保留代理路径配置
-    const proxyUrlObj = new URL(proxyUrl);
-    const basePath = `${proxyUrlObj.origin}${proxyUrlObj.pathname.replace(/\/$/, '')}`;
     const normalizedRelativePath = relativePath.startsWith('/') ? relativePath : `/${relativePath}`;
-
     return `${basePath}${normalizedRelativePath}`;
   } catch (error) {
     console.warn('转换 tgState 代理URL失败:', error);
@@ -137,7 +176,7 @@ export function applyProxyToImageUrls<T extends { url: string }>(images: T[]): T
  * 检查是否是 Telegram 图片
  */
 export function isTelegramImage(url: string): boolean {
-  return url.includes('api.telegram.org/file/bot') || url.includes('/api/telegram/image?file_id=');
+  return url.includes('api.telegram.org/file/bot') || url.includes('/api/telegram/image');
 }
 
 /**

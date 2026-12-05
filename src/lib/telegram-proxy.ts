@@ -1,11 +1,53 @@
 /**
  * Telegram 请求代理工具
- * 为发往 https://api.telegram.org 的请求按需附加 undici ProxyAgent
+ * 为发往 https://api.telegram.org 的请求按需附加 undici ProxyAgent（进程级单例复用）
  * 只在服务端环境（Node.js Runtime）下使用
  */
 
-const TELEGRAM_PROXY_ENABLED = process.env.TELEGRAM_PROXY_ENABLED === 'true';
-const TELEGRAM_PROXY_URL = process.env.TELEGRAM_PROXY_URL || '';
+let cachedProxyUrl: string | null = null;
+let cachedProxyAgent: unknown | null = null;
+
+function getOrCreateProxyAgent(proxyUrl: string): unknown | null {
+  if (cachedProxyAgent && cachedProxyUrl === proxyUrl) {
+    return cachedProxyAgent;
+  }
+
+  try {
+    // 动态引入，避免类型依赖，并且只在服务端执行
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const undici = require('undici');
+    if (undici?.ProxyAgent) {
+      const previousAgent = cachedProxyAgent as { close?: () => Promise<void> | void } | null;
+      const agent = new undici.ProxyAgent(proxyUrl);
+      cachedProxyUrl = proxyUrl;
+      cachedProxyAgent = agent;
+      // 仅在 proxyUrl 变更时尝试温和关闭旧实例，避免泄露连接池
+      if (previousAgent && typeof previousAgent.close === 'function') {
+        try {
+          const maybePromise = previousAgent.close();
+          if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+            (maybePromise as Promise<void>).catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return agent;
+    }
+  } catch {
+    // 代理不可用时静默回退为直连
+  }
+
+  return null;
+}
+
+/**
+ * 重置缓存的 ProxyAgent（仅用于测试）
+ */
+export function resetTelegramProxyAgentForTests(): void {
+  cachedProxyUrl = null;
+  cachedProxyAgent = null;
+}
 
 /**
  * 对 Telegram Bot 直连 URL 做脱敏（bot<TOKEN> -> bot***）
@@ -45,24 +87,21 @@ export function maskTelegramBotToken(
  * 为指定 URL 构造带 Telegram 代理的 RequestInit
  * - 仅当启用 TELEGRAM_PROXY_ENABLED 且 TELEGRAM_PROXY_URL 有值时生效
  * - 仅匹配 api.telegram.org 域名
+ * - 复用进程级单例 ProxyAgent，避免每次请求泄漏连接池与重复握手
  * - 失败时静默回退为直连，请求方逻辑不受影响
  */
 export function buildFetchInitFor(url: string, extra: RequestInit = {}): RequestInit {
+  const proxyEnabled = process.env.TELEGRAM_PROXY_ENABLED === 'true';
+  const proxyUrl = process.env.TELEGRAM_PROXY_URL || '';
+
   if (
-    TELEGRAM_PROXY_ENABLED &&
-    TELEGRAM_PROXY_URL &&
+    proxyEnabled &&
+    proxyUrl &&
     /^https?:\/\/api\.telegram\.org\//i.test(url)
   ) {
-    try {
-      // 动态引入，避免类型依赖，并且只在服务端执行
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const undici = require('undici');
-      if (undici?.ProxyAgent) {
-        const dispatcher = new undici.ProxyAgent(TELEGRAM_PROXY_URL);
-        return { dispatcher, ...extra } as RequestInit;
-      }
-    } catch {
-      // 代理不可用时静默回退为直连
+    const dispatcher = getOrCreateProxyAgent(proxyUrl);
+    if (dispatcher) {
+      return { dispatcher, ...extra } as RequestInit;
     }
   }
 

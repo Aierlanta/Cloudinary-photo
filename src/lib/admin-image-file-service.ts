@@ -4,7 +4,13 @@ import { isIP } from 'net';
 import { databaseService } from '@/lib/database';
 import { AppError, ErrorType } from '@/types/errors';
 import { convertTgStateToProxyUrl, getFileExtensionFromUrl } from '@/lib/image-utils';
-import { buildFetchInitFor } from '@/lib/telegram-proxy';
+import { buildFetchInitFor, redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
+import {
+  fetchTelegramImageStream,
+  parseTelegramProxyUrl,
+  sniffImageContentType
+} from '@/lib/telegram-image-fetch';
+import { parseTelegramBotId } from '@/lib/image-download';
 import { createRemoteOwnerRedirect } from '@/lib/swarm-node';
 
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024;
@@ -48,65 +54,17 @@ function sanitizeFilenameBase(value: string): string {
     .slice(0, 120);
 }
 
-function sniffImageContentTypeFromBytes(bytes: Uint8Array): string | null {
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) return 'image/png';
-  if (
-    bytes.length >= 6 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
-  ) return 'image/gif';
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) return 'image/webp';
-  if (
-    bytes.length >= 12 &&
-    bytes[4] === 0x66 &&
-    bytes[5] === 0x74 &&
-    bytes[6] === 0x79 &&
-    bytes[7] === 0x70 &&
-    bytes[8] === 0x61 &&
-    bytes[9] === 0x76 &&
-    bytes[10] === 0x69 &&
-    (bytes[11] === 0x66 || bytes[11] === 0x73)
-  ) return 'image/avif';
-  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp';
-  if (bytes.length >= 4 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) return 'image/x-icon';
-  if (
-    bytes.length >= 4 &&
-    ((bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
-      (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a))
-  ) return 'image/tiff';
-  return null;
-}
-
 function normalizeContentType(raw: string | null, headBytes: Uint8Array): string {
   const candidate = (raw || 'application/octet-stream').split(';')[0].trim().toLowerCase();
   if (candidate.startsWith('image/')) return candidate;
-  const sniffed = sniffImageContentTypeFromBytes(headBytes);
-  return sniffed || 'application/octet-stream';
+
+  // 安全兜底：非图片类型一律降为 octet-stream，避免浏览器渲染潜在 HTML/JS
+  let safe = candidate === 'application/octet-stream' ? candidate : 'application/octet-stream';
+  if (safe === 'application/octet-stream') {
+    const sniffed = sniffImageContentType(headBytes);
+    if (sniffed) safe = sniffed;
+  }
+  return safe;
 }
 
 function extFromMime(mime: string): string {
@@ -306,10 +264,24 @@ async function fetchWithRedirectGuard(initialUrl: URL, init: RequestInit, allowe
   let current = initialUrl;
   for (let i = 0; i <= maxRedirects; i++) {
     await assertSafeOutboundUrl(current, allowedHostPatterns);
-    const resp = await fetch(
-      current.toString(),
-      buildFetchInitFor(current.toString(), { ...init, redirect: 'manual' } as RequestInit)
-    );
+    let resp: Response;
+    try {
+      resp = await fetch(
+        current.toString(),
+        buildFetchInitFor(current.toString(), { ...init, redirect: 'manual' } as RequestInit)
+      );
+    } catch (e) {
+      const err = e as { name?: string; code?: string };
+      const name = typeof err?.name === 'string' ? err.name : undefined;
+      const code = typeof err?.code === 'string' ? err.code : undefined;
+      const isTimeout = name === 'TimeoutError' || name === 'AbortError';
+      throw new AppError(
+        ErrorType.EXTERNAL_SERVICE_ERROR,
+        isTimeout ? '请求上游超时' : '请求上游失败',
+        isTimeout ? 504 : 502,
+        { url: redactTelegramBotTokenInUrl(current.toString()), name, code }
+      );
+    }
 
     if ([301, 302, 303, 307, 308].includes(resp.status)) {
       try {
@@ -389,6 +361,63 @@ async function buildLimitedRewindStream(body: ReadableStream<Uint8Array>, maxByt
   return { stream, head };
 }
 
+function extractTelegramFilePathFromDirectUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    if (u.hostname !== 'api.telegram.org') return null;
+    const m = u.pathname.match(/^\/file\/bot[^/]+\/(.+)$/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTelegramRecord(image: {
+  primaryProvider?: string | null;
+  telegramFileId?: string | null;
+  url: string;
+}): boolean {
+  return (
+    image.primaryProvider === 'telegram' ||
+    Boolean(image.telegramFileId) ||
+    image.url.includes('api.telegram.org/file/bot') ||
+    image.url.includes('/api/telegram/image')
+  );
+}
+
+function buildAdminFileResponse(options: {
+  stream: ReadableStream<Uint8Array>;
+  detectedContentType: string;
+  requestedDisposition: 'inline' | 'attachment';
+  baseName: string;
+  urlForExt: string;
+  contentLength?: number;
+  maxBytes: number;
+}): Response {
+  const { stream, detectedContentType, requestedDisposition, baseName, urlForExt, contentLength, maxBytes } = options;
+  const isSvg = detectedContentType === 'image/svg+xml';
+  const safeDisposition =
+    requestedDisposition === 'inline' && INLINE_SAFE_IMAGE_MIMES.has(detectedContentType) && !isSvg
+      ? 'inline'
+      : 'attachment';
+  const responseContentType = isSvg ? 'application/octet-stream' : detectedContentType;
+  const urlExt = getFileExtensionFromUrl(urlForExt);
+  const mimeExt = extFromMime(detectedContentType);
+  const filenameWithExt = `${baseName}.${mimeExt !== 'bin' ? mimeExt : (urlExt || 'bin')}`;
+
+  const headers = new Headers();
+  headers.set('Content-Type', responseContentType);
+  headers.set('Content-Disposition', buildContentDisposition(safeDisposition, filenameWithExt));
+  headers.set('Cache-Control', 'no-store');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'no-referrer');
+  if (typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength > 0 && contentLength <= maxBytes) {
+    headers.set('Content-Length', String(contentLength));
+  }
+
+  return new NextResponse(stream, { status: 200, headers });
+}
+
 export async function serveAdminImageFileFromOwner(request: NextRequest, imageId: string): Promise<Response> {
   const maxBytes = getMaxBytes();
   const image = await databaseService.getImage(imageId);
@@ -399,13 +428,63 @@ export async function serveAdminImageFileFromOwner(request: NextRequest, imageId
   const ownerRedirect = createRemoteOwnerRedirect(request, image, 'admin-file');
   if (ownerRedirect) return ownerRedirect;
 
-  const requestedDisposition = request.nextUrl.searchParams.get('disposition') === 'inline' ? 'inline' : 'attachment';
+  const requestedDisposition: 'inline' | 'attachment' =
+    request.nextUrl.searchParams.get('disposition') === 'inline' ? 'inline' : 'attachment';
+  const baseName = sanitizeFilenameBase(image.title || image.publicId || image.id || 'image') || 'image';
+
+  // Telegram 图片：通过 fetchTelegramImageStream 在进程内自动刷新过期 file_path 并流式回传
+  if (isTelegramRecord(image)) {
+    const parsedProxy = parseTelegramProxyUrl(image.url);
+    const botId = parsedProxy?.botId || parseTelegramBotId(image);
+    const fileId = image.telegramFileId || parsedProxy?.fileId || null;
+    const filePath =
+      image.telegramFilePath ||
+      parsedProxy?.filePath ||
+      extractTelegramFilePathFromDirectUrl(image.url);
+
+    if (fileId || filePath) {
+      const tgResult = await fetchTelegramImageStream({ fileId, botId, filePath });
+      if (tgResult.ok) {
+        if (typeof tgResult.contentLength === 'number' && tgResult.contentLength > maxBytes) {
+          await tgResult.stream.cancel().catch(() => {});
+          throw new AppError(ErrorType.FILE_TOO_LARGE, '文件过大，已拒绝下载', 413, {
+            contentLength: tgResult.contentLength,
+            maxBytes,
+          });
+        }
+        const { stream, head } = await buildLimitedRewindStream(tgResult.stream, maxBytes);
+        const detectedContentType = normalizeContentType(tgResult.contentType, head);
+        return buildAdminFileResponse({
+          stream,
+          detectedContentType,
+          requestedDisposition,
+          baseName,
+          urlForExt: tgResult.filePath || image.url,
+          contentLength: tgResult.contentLength,
+          maxBytes,
+        });
+      }
+
+      // 若是相对代理路径且进程内取图失败，不再尝试将其作为外链 URL fetch
+      if (parsedProxy && !image.telegramBotToken) {
+        throw new AppError(
+          ErrorType.EXTERNAL_SERVICE_ERROR,
+          `获取 Telegram 图片失败 (HTTP ${tgResult.status})`,
+          tgResult.status === 410 ? 410 : 502,
+          { status: tgResult.status, error: tgResult.body?.error }
+        );
+      }
+    }
+  }
+
   let sourceUrlStr = convertTgStateToProxyUrl(image.url.replace(/^http:/, 'https:'));
   let sourceUrl: URL;
   try {
     sourceUrl = new URL(sourceUrlStr);
   } catch {
-    throw new AppError(ErrorType.VALIDATION_ERROR, '图片源地址格式无效', 400, { url: sourceUrlStr });
+    throw new AppError(ErrorType.VALIDATION_ERROR, '图片源地址格式无效', 400, {
+      url: redactTelegramBotTokenInUrl(sourceUrlStr),
+    });
   }
 
   const upstream = await fetchWithRedirectGuard(
@@ -415,6 +494,7 @@ export async function serveAdminImageFileFromOwner(request: NextRequest, imageId
     3
   );
   if (!upstream.ok) {
+    await upstream.body?.cancel?.().catch(() => {});
     throw new AppError(ErrorType.EXTERNAL_SERVICE_ERROR, `下载源图失败 (HTTP ${upstream.status})`, 502, {
       status: upstream.status,
       statusText: upstream.statusText,
@@ -425,38 +505,28 @@ export async function serveAdminImageFileFromOwner(request: NextRequest, imageId
   }
 
   const contentLengthHeader = upstream.headers.get('content-length');
+  let parsedContentLength: number | undefined;
   if (contentLengthHeader) {
     const len = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(len) && len > maxBytes) {
+      await upstream.body.cancel().catch(() => {});
       throw new AppError(ErrorType.FILE_TOO_LARGE, '文件过大，已拒绝下载', 413, { contentLength: len, maxBytes });
+    }
+    if (Number.isFinite(len) && len > 0) {
+      parsedContentLength = len;
     }
   }
 
   const { stream, head } = await buildLimitedRewindStream(upstream.body as ReadableStream<Uint8Array>, maxBytes);
   const detectedContentType = normalizeContentType(upstream.headers.get('content-type'), head);
-  const isSvg = detectedContentType === 'image/svg+xml';
-  const safeDisposition =
-    requestedDisposition === 'inline' && INLINE_SAFE_IMAGE_MIMES.has(detectedContentType) && !isSvg
-      ? 'inline'
-      : 'attachment';
-  const responseContentType = isSvg ? 'application/octet-stream' : detectedContentType;
-  const baseName = sanitizeFilenameBase(image.title || image.publicId || image.id || 'image') || 'image';
-  const urlExt = getFileExtensionFromUrl(sourceUrl.toString());
-  const mimeExt = extFromMime(detectedContentType);
-  const filenameWithExt = `${baseName}.${mimeExt !== 'bin' ? mimeExt : (urlExt || 'bin')}`;
 
-  const headers = new Headers();
-  headers.set('Content-Type', responseContentType);
-  headers.set('Content-Disposition', buildContentDisposition(safeDisposition, filenameWithExt));
-  headers.set('Cache-Control', 'no-store');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Referrer-Policy', 'no-referrer');
-  if (contentLengthHeader) {
-    const len = Number.parseInt(contentLengthHeader, 10);
-    if (Number.isFinite(len) && len > 0 && len <= maxBytes) {
-      headers.set('Content-Length', String(len));
-    }
-  }
-
-  return new NextResponse(stream, { status: 200, headers });
+  return buildAdminFileResponse({
+    stream,
+    detectedContentType,
+    requestedDisposition,
+    baseName,
+    urlForExt: sourceUrl.toString(),
+    contentLength: parsedContentLength,
+    maxBytes,
+  });
 }

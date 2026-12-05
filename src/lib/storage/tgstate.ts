@@ -73,7 +73,27 @@ export class TgStateService extends ImageStorageService {
         signal: AbortSignal.timeout(this.timeout)
       });
 
-      const result: TgStateResponse = await response.json();
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => '');
+        throw new StorageError(
+          `tgState 上传失败 (HTTP ${response.status}): ${response.statusText || bodyText.slice(0, 200)}`,
+          StorageProvider.TGSTATE,
+          response.status >= 500 ? 'SERVER_ERROR' : 'UPLOAD_FAILED_HTTP',
+          { status: response.status, statusText: response.statusText, body: bodyText.slice(0, 500) }
+        );
+      }
+
+      let result: TgStateResponse;
+      try {
+        result = await response.json();
+      } catch (parseError) {
+        throw new StorageError(
+          `tgState 响应解析失败: ${parseError instanceof Error ? parseError.message : '非 JSON 响应'}`,
+          StorageProvider.TGSTATE,
+          'INVALID_RESPONSE',
+          { status: response.status }
+        );
+      }
 
       if (result.code !== 1) {
         throw new StorageError(

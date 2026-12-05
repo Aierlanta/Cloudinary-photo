@@ -60,6 +60,16 @@ export const RESPONSE_RANDOM_PREFETCH_PER_KEY = parsePositiveIntegerEnv(
   process.env.RESPONSE_RANDOM_PREFETCH_PER_KEY,
   2
 );
+export const RESPONSE_RANDOM_PREFETCH_MAX_BYTES = parsePositiveIntegerEnv(
+  process.env.RESPONSE_RANDOM_PREFETCH_MAX_BYTES,
+  64 * 1024 * 1024
+);
+export const RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES = parsePositiveIntegerEnv(
+  process.env.RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES,
+  10 * 1024 * 1024
+);
+
+const PRUNE_SWEEP_INTERVAL_MS = 30_000;
 
 export const RESPONSE_FINAL_CACHE_TTL_MS = parsePositiveIntegerEnv(
   process.env.RESPONSE_FINAL_CACHE_TTL_MS,
@@ -220,28 +230,69 @@ export function buildFinalResponseCacheKey(image: Pick<Image, 'id' | 'publicId' 
 
 export class RandomPrefetchQueueCache {
   private slots = new Map<string, RandomPrefetchSlot>();
+  private totalBytes = 0;
+  private lastPruneAt = 0;
+  private options: {
+    perKey: number;
+    maxKeys: number;
+    maxBytes: number;
+    maxEntryBytes: number;
+  };
 
   constructor(
-    private options: {
+    options: {
       perKey: number;
       maxKeys: number;
+      maxBytes?: number;
+      maxEntryBytes?: number;
     }
-  ) {}
+  ) {
+    this.options = {
+      perKey: options.perKey,
+      maxKeys: options.maxKeys,
+      maxBytes: options.maxBytes ?? RESPONSE_RANDOM_PREFETCH_MAX_BYTES,
+      maxEntryBytes: options.maxEntryBytes ?? RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES
+    };
+  }
 
-  configure(options: Partial<{ perKey: number; maxKeys: number }>): void {
+  configure(options: Partial<{ perKey: number; maxKeys: number; maxBytes: number; maxEntryBytes: number }>): void {
     this.options = {
       perKey: options.perKey && options.perKey > 0 ? Math.floor(options.perKey) : this.options.perKey,
-      maxKeys: options.maxKeys && options.maxKeys > 0 ? Math.floor(options.maxKeys) : this.options.maxKeys
+      maxKeys: options.maxKeys && options.maxKeys > 0 ? Math.floor(options.maxKeys) : this.options.maxKeys,
+      maxBytes: options.maxBytes && options.maxBytes > 0 ? Math.floor(options.maxBytes) : this.options.maxBytes,
+      maxEntryBytes:
+        options.maxEntryBytes && options.maxEntryBytes > 0
+          ? Math.floor(options.maxEntryBytes)
+          : this.options.maxEntryBytes
     };
     this.enforceLimit();
   }
 
   reset(): void {
     this.slots.clear();
+    this.totalBytes = 0;
+    this.lastPruneAt = 0;
   }
 
   getPerKey(): number {
     return this.options.perKey;
+  }
+
+  stats(now: number = Date.now()): {
+    keys: number;
+    bytes: number;
+    maxBytes: number;
+    maxKeys: number;
+    maxEntryBytes: number;
+  } {
+    this.pruneExpired(now);
+    return {
+      keys: this.slots.size,
+      bytes: this.totalBytes,
+      maxBytes: this.options.maxBytes,
+      maxKeys: this.options.maxKeys,
+      maxEntryBytes: this.options.maxEntryBytes
+    };
   }
 
   keys(now: number = Date.now()): string[] {
@@ -256,8 +307,8 @@ export class RandomPrefetchQueueCache {
     hasInflight: boolean;
     expiresAt?: number;
   } {
-    this.pruneExpired(now);
-    const slot = this.slots.get(key);
+    this.maybePeriodicPrune(now);
+    const slot = this.pruneSlot(key, now);
     return {
       hasSlot: Boolean(slot),
       itemCount: slot?.items.length ?? 0,
@@ -268,17 +319,20 @@ export class RandomPrefetchQueueCache {
   }
 
   getItemCount(key: string, now: number = Date.now()): number {
-    this.pruneExpired(now);
-    return this.slots.get(key)?.items.length ?? 0;
+    this.maybePeriodicPrune(now);
+    return this.pruneSlot(key, now)?.items.length ?? 0;
   }
 
   take(key: string, now: number = Date.now()): CachedImageResponse | undefined {
-    this.pruneExpired(now);
+    this.maybePeriodicPrune(now);
     const slot = this.slots.get(key);
     if (!slot) return undefined;
 
     while (slot.items.length > 0) {
       const item = slot.items.shift();
+      if (item) {
+        this.totalBytes = Math.max(0, this.totalBytes - this.itemByteSize(item));
+      }
       if (item && item.expiresAt > now) {
         slot.lastAccessedAt = now;
         this.touch(key, slot);
@@ -296,6 +350,11 @@ export class RandomPrefetchQueueCache {
   }
 
   enqueue(key: string, item: CachedImageResponse, ttlMs: number, now: number = Date.now()): boolean {
+    const size = this.itemByteSize(item);
+    if (size > this.options.maxEntryBytes || size > this.options.maxBytes) {
+      return false;
+    }
+
     const expiresAt = now + ttlMs;
     const slot = this.slots.get(key) ?? {
       items: [],
@@ -303,15 +362,19 @@ export class RandomPrefetchQueueCache {
       lastAccessedAt: now
     };
 
-    slot.items.push({ ...item, expiresAt });
+    slot.items.push({ ...item, size, expiresAt });
+    this.totalBytes += size;
     while (slot.items.length > this.options.perKey) {
-      slot.items.shift();
+      const removed = slot.items.shift();
+      if (removed) {
+        this.totalBytes = Math.max(0, this.totalBytes - this.itemByteSize(removed));
+      }
     }
     slot.expiresAt = Math.max(expiresAt, ...slot.items.map((entry) => entry.expiresAt));
     slot.lastAccessedAt = now;
     this.touch(key, slot);
     this.enforceLimit(now);
-    return true;
+    return this.slots.get(key)?.items.some((entry) => entry.imageId === item.imageId) ?? false;
   }
 
   setInflight(key: string, inflight: Promise<void>, ttlMs: number, now: number = Date.now()): void {
@@ -329,8 +392,8 @@ export class RandomPrefetchQueueCache {
   }
 
   getInflight(key: string, now: number = Date.now()): Promise<void> | undefined {
-    this.pruneExpired(now);
-    return this.slots.get(key)?.inflight;
+    this.maybePeriodicPrune(now);
+    return this.pruneSlot(key, now)?.inflight;
   }
 
   clearInflight(key: string, now: number = Date.now()): void {
@@ -346,12 +409,30 @@ export class RandomPrefetchQueueCache {
   }
 
   setSlotForTests(key: string, expiresAt: number, item?: CachedImageResponse): void {
+    this.deleteSlot(key);
+    const items = item ? [{ ...item, size: this.itemByteSize(item), expiresAt }] : [];
+    for (const entry of items) {
+      this.totalBytes += entry.size;
+    }
     this.slots.set(key, {
-      items: item ? [{ ...item, expiresAt }] : [],
+      items,
       expiresAt,
       lastAccessedAt: Date.now()
     });
     this.enforceLimit();
+  }
+
+  private itemByteSize(item: CachedImageResponse): number {
+    return item.size || item.buffer.length;
+  }
+
+  private deleteSlot(key: string): void {
+    const existing = this.slots.get(key);
+    if (!existing) return;
+    for (const item of existing.items) {
+      this.totalBytes = Math.max(0, this.totalBytes - this.itemByteSize(item));
+    }
+    this.slots.delete(key);
   }
 
   private touch(key: string, slot: RandomPrefetchSlot): void {
@@ -359,24 +440,80 @@ export class RandomPrefetchQueueCache {
     this.slots.set(key, slot);
   }
 
-  private pruneExpired(now: number = Date.now()): void {
-    for (const [key, slot] of this.slots.entries()) {
-      slot.items = slot.items.filter((item) => item.expiresAt > now);
+  private pruneSlot(key: string, now: number): RandomPrefetchSlot | undefined {
+    const slot = this.slots.get(key);
+    if (!slot) return undefined;
+
+    if (slot.items.length > 0) {
+      const kept: ExpiringCachedImageResponse[] = [];
+      for (const item of slot.items) {
+        if (item.expiresAt > now) {
+          kept.push(item);
+        } else {
+          this.totalBytes = Math.max(0, this.totalBytes - this.itemByteSize(item));
+        }
+      }
+      slot.items = kept;
       if (slot.items.length > 0) {
-        slot.expiresAt = Math.max(...slot.items.map((item) => item.expiresAt));
+        slot.expiresAt = Math.max(...slot.items.map((entry) => entry.expiresAt));
       }
-      if (!slot.inflight && (slot.items.length === 0 || slot.expiresAt <= now)) {
-        this.slots.delete(key);
-      }
+    }
+
+    if (!slot.inflight && (slot.items.length === 0 || slot.expiresAt <= now)) {
+      this.slots.delete(key);
+      return undefined;
+    }
+    return slot;
+  }
+
+  private maybePeriodicPrune(now: number): void {
+    if (this.slots.size === 0) return;
+    if (this.lastPruneAt === 0) {
+      this.lastPruneAt = now;
+      return;
+    }
+    if (now - this.lastPruneAt >= PRUNE_SWEEP_INTERVAL_MS || now < this.lastPruneAt) {
+      this.pruneExpired(now);
+    }
+  }
+
+  private pruneExpired(now: number = Date.now()): void {
+    this.lastPruneAt = now;
+    for (const key of Array.from(this.slots.keys())) {
+      this.pruneSlot(key, now);
     }
   }
 
   private enforceLimit(now: number = Date.now()): void {
-    this.pruneExpired(now);
+    if (this.slots.size > this.options.maxKeys || this.totalBytes > this.options.maxBytes) {
+      this.pruneExpired(now);
+    } else {
+      this.maybePeriodicPrune(now);
+    }
+
     while (this.slots.size > this.options.maxKeys) {
       const removableKey = Array.from(this.slots.entries()).find(([, slot]) => !slot.inflight)?.[0];
       if (!removableKey) break;
-      this.slots.delete(removableKey);
+      this.deleteSlot(removableKey);
+    }
+
+    while (this.totalBytes > this.options.maxBytes) {
+      // 优先淘汰最久未访问槽位中的最旧项（避免误删带 inflight 的槽位本身）
+      let evicted = false;
+      for (const [key, slot] of Array.from(this.slots.entries())) {
+        if (slot.items.length > 0) {
+          const removed = slot.items.shift();
+          if (removed) {
+            this.totalBytes = Math.max(0, this.totalBytes - this.itemByteSize(removed));
+            evicted = true;
+          }
+          if (slot.items.length === 0 && !slot.inflight) {
+            this.slots.delete(key);
+          }
+          break;
+        }
+      }
+      if (!evicted) break;
     }
   }
 }
@@ -384,6 +521,7 @@ export class RandomPrefetchQueueCache {
 export class FinalResponseCache {
   private entries = new Map<string, FinalResponseCacheEntry>();
   private totalBytes = 0;
+  private lastPruneAt = 0;
 
   constructor(
     private options: {
@@ -407,10 +545,11 @@ export class FinalResponseCache {
   reset(): void {
     this.entries.clear();
     this.totalBytes = 0;
+    this.lastPruneAt = 0;
   }
 
   get(key: string, now: number = Date.now()): FinalResponseCacheEntry | undefined {
-    this.pruneExpired(now);
+    this.maybePeriodicPrune(now);
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= now) {
@@ -426,7 +565,7 @@ export class FinalResponseCache {
 
   set(key: string, item: CachedImageResponse, ttlMs: number = this.options.ttlMs, now: number = Date.now()): boolean {
     const size = item.size || item.buffer.length;
-    if (size > this.options.maxEntryBytes) {
+    if (size > this.options.maxEntryBytes || size > this.options.maxBytes) {
       return false;
     }
 
@@ -456,11 +595,23 @@ export class FinalResponseCache {
   private delete(key: string): void {
     const existing = this.entries.get(key);
     if (!existing) return;
-    this.totalBytes -= existing.size;
+    this.totalBytes = Math.max(0, this.totalBytes - existing.size);
     this.entries.delete(key);
   }
 
+  private maybePeriodicPrune(now: number): void {
+    if (this.entries.size === 0) return;
+    if (this.lastPruneAt === 0) {
+      this.lastPruneAt = now;
+      return;
+    }
+    if (now - this.lastPruneAt >= PRUNE_SWEEP_INTERVAL_MS || now < this.lastPruneAt) {
+      this.pruneExpired(now);
+    }
+  }
+
   private pruneExpired(now: number = Date.now()): void {
+    this.lastPruneAt = now;
     for (const [key, entry] of this.entries.entries()) {
       if (entry.expiresAt <= now) {
         this.delete(key);
@@ -469,7 +620,11 @@ export class FinalResponseCache {
   }
 
   private enforceLimit(now: number = Date.now()): void {
-    this.pruneExpired(now);
+    if (this.entries.size > this.options.maxKeys || this.totalBytes > this.options.maxBytes) {
+      this.pruneExpired(now);
+    } else {
+      this.maybePeriodicPrune(now);
+    }
     while (this.entries.size > this.options.maxKeys || this.totalBytes > this.options.maxBytes) {
       const oldestKey = this.entries.keys().next().value;
       if (!oldestKey) break;
@@ -480,7 +635,9 @@ export class FinalResponseCache {
 
 export const randomPrefetchCache = new RandomPrefetchQueueCache({
   perKey: RESPONSE_RANDOM_PREFETCH_PER_KEY,
-  maxKeys: RESPONSE_RANDOM_PREFETCH_MAX_KEYS
+  maxKeys: RESPONSE_RANDOM_PREFETCH_MAX_KEYS,
+  maxBytes: RESPONSE_RANDOM_PREFETCH_MAX_BYTES,
+  maxEntryBytes: RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES
 });
 
 export const finalResponseCache = new FinalResponseCache({
