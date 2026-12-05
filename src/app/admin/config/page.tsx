@@ -260,8 +260,12 @@ const {
   useEffect(() => {
     loadConfig()
     loadGroups()
+  }, [loadConfig, loadGroups])
+
+  // 加载各节点 Cloudinary 用量
+  useEffect(() => {
     loadCloudinaryUsage().catch(() => {})
-  }, [loadConfig, loadGroups, loadCloudinaryUsage])
+  }, [loadCloudinaryUsage])
 
   const saveConfig = async () => {
     if (!config) {

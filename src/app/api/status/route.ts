@@ -229,7 +229,11 @@ async function getAPIStatus(request: NextRequest): Promise<Response> {
         ])
       : await Promise.all([
           Promise.resolve(getCloudinarySummaryStatus()),
-          metrics.time('db.summary_stats', async () => databaseService.getStats(metrics))
+          metrics.time('db.summary_stats', async () =>
+            dbStatus.healthy
+              ? databaseService.getStats(metrics).catch(() => ({ totalImages: 0, totalGroups: 0 }))
+              : { totalImages: 0, totalGroups: 0 }
+          )
         ]);
 
     const duration = Math.round(metrics.finish().totalMs);

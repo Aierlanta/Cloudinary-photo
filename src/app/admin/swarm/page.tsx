@@ -168,8 +168,11 @@ export default function SwarmPage() {
 
   useEffect(() => {
     loadSwarmConfig();
+  }, [loadSwarmConfig]);
+
+  useEffect(() => {
     refreshSwarmNodeViews().catch(() => {});
-  }, [loadSwarmConfig, refreshSwarmNodeViews]);
+  }, [refreshSwarmNodeViews]);
 
   const saveSwarmConfig = async () => {
     if (!swarmConfig) return;

@@ -340,77 +340,92 @@ async function maybeTriggerAutomaticGuard(
   }
   lastAutoGuardCheckAt = now;
 
-  const start = new Date(now - config.guardTriggerWindowMinutes * 60 * 1000);
-  const uniqueIpRows = await prisma.accessLog.groupBy({
-    by: ['ip'],
-    where: {
-      timestamp: { gte: start },
-      path: { startsWith: '/api/' },
-      NOT: [
-        { path: { startsWith: '/api/admin' } },
-        { path: { startsWith: '/api/internal' } }
-      ]
-    }
-  });
-  const nonWhitelistIpCount = uniqueIpRows
-    .map((row) => row.ip)
-    .filter((ip) => !isIPInParsedWhitelist(ip, parsedWhitelist)).length;
+  try {
+    const start = new Date(now - config.guardTriggerWindowMinutes * 60 * 1000);
+    const uniqueIpRows = await prisma.accessLog.groupBy({
+      by: ['ip'],
+      where: {
+        timestamp: { gte: start },
+        path: { startsWith: '/api/' },
+        NOT: [
+          { path: { startsWith: '/api/admin' } },
+          { path: { startsWith: '/api/internal' } }
+        ]
+      }
+    });
+    const nonWhitelistIpCount = uniqueIpRows
+      .map((row) => row.ip)
+      .filter((ip) => !isIPInParsedWhitelist(ip, parsedWhitelist)).length;
 
-  if (nonWhitelistIpCount < config.guardTriggerUniqueIpThreshold) {
+    if (nonWhitelistIpCount < config.guardTriggerUniqueIpThreshold) {
+      return config;
+    }
+
+    const reason = `${config.guardTriggerWindowMinutes} 分钟内检测到 ${nonWhitelistIpCount} 个非白名单 IP 请求`;
+    const updated = await prisma.securityConfig.update({
+      where: { id: SECURITY_CONFIG_ID },
+      data: {
+        guardEnabled: true,
+        guardTriggeredAt: new Date(),
+        guardTriggeredReason: reason
+      }
+    });
+    clearRiskControlCache();
+    return normalizeSecurityConfig(updated);
+  } catch (error) {
+    console.error('Failed to check automatic guard trigger:', error);
     return config;
   }
-
-  const reason = `${config.guardTriggerWindowMinutes} 分钟内检测到 ${nonWhitelistIpCount} 个非白名单 IP 请求`;
-  const updated = await prisma.securityConfig.update({
-    where: { id: SECURITY_CONFIG_ID },
-    data: {
-      guardEnabled: true,
-      guardTriggeredAt: new Date(),
-      guardTriggeredReason: reason
-    }
-  });
-  clearRiskControlCache();
-  return normalizeSecurityConfig(updated);
 }
 
 export async function evaluatePublicRiskControl(ip: string): Promise<RiskControlDecision> {
-  const cacheEntry = await getCachedRiskControlEntry();
-  const initialSnapshot = cacheEntry.value;
-  const activeConfig = await maybeTriggerAutomaticGuard(initialSnapshot, cacheEntry.parsedWhitelist);
-  const snapshot = activeConfig === initialSnapshot.config
-    ? initialSnapshot
-    : { ...initialSnapshot, config: activeConfig };
+  try {
+    const cacheEntry = await getCachedRiskControlEntry();
+    const initialSnapshot = cacheEntry.value;
+    const activeConfig = await maybeTriggerAutomaticGuard(initialSnapshot, cacheEntry.parsedWhitelist);
+    const snapshot = activeConfig === initialSnapshot.config
+      ? initialSnapshot
+      : { ...initialSnapshot, config: activeConfig };
 
-  const isWhitelisted = isIPInParsedWhitelist(ip, cacheEntry.parsedWhitelist);
-  if (isWhitelisted) {
+    const isWhitelisted = isIPInParsedWhitelist(ip, cacheEntry.parsedWhitelist);
+    if (isWhitelisted) {
+      return {
+        isWhitelisted: true,
+        whitelistOnlyBlocked: false,
+        guardLimited: false
+      };
+    }
+
+    if (snapshot.config.whitelistOnlyEnabled) {
+      return {
+        isWhitelisted: false,
+        whitelistOnlyBlocked: true,
+        guardLimited: false,
+        reason: '当前处于白名单模式，仅白名单 IP 可以访问公开 API'
+      };
+    }
+
+    if (snapshot.config.guardEnabled) {
+      return {
+        isWhitelisted: false,
+        whitelistOnlyBlocked: false,
+        guardLimited: true,
+        reason: GUARD_RATE_LIMIT.message
+      };
+    }
+
     return {
-      isWhitelisted: true,
+      isWhitelisted: false,
+      whitelistOnlyBlocked: false,
+      guardLimited: false
+    };
+  } catch (error) {
+    console.error('Failed to evaluate public risk control:', error);
+    // 可用性优先：数据库不可用时放行风控评估，避免阻断公开接口或健康检查降级响应
+    return {
+      isWhitelisted: false,
       whitelistOnlyBlocked: false,
       guardLimited: false
     };
   }
-
-  if (snapshot.config.whitelistOnlyEnabled) {
-    return {
-      isWhitelisted: false,
-      whitelistOnlyBlocked: true,
-      guardLimited: false,
-      reason: '当前处于白名单模式，仅白名单 IP 可以访问公开 API'
-    };
-  }
-
-  if (snapshot.config.guardEnabled) {
-    return {
-      isWhitelisted: false,
-      whitelistOnlyBlocked: false,
-      guardLimited: true,
-      reason: GUARD_RATE_LIMIT.message
-    };
-  }
-
-  return {
-    isWhitelisted: false,
-    whitelistOnlyBlocked: false,
-    guardLimited: false
-  };
 }

@@ -208,4 +208,69 @@ describe('risk-control', () => {
     }));
     expect(decision.guardLimited).toBe(true);
   });
+
+  it('数据库不可达或鉴权失败时 evaluatePublicRiskControl 应优雅降级放行', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const dbAuthError = new Error('Authentication failed against database server');
+    dbAuthError.name = 'PrismaClientInitializationError';
+    mockPrisma.securityConfig.upsert.mockRejectedValueOnce(dbAuthError);
+    mockPrisma.iPWhitelistEntry.findMany.mockRejectedValueOnce(dbAuthError);
+
+    try {
+      const degradedDecision = await evaluatePublicRiskControl('203.0.113.99');
+
+      expect(degradedDecision).toEqual({
+        isWhitelisted: false,
+        whitelistOnlyBlocked: false,
+        guardLimited: false
+      });
+
+      // 不应缓存失败结果；数据库恢复后应立即正常生效
+      mockPrisma.securityConfig.upsert.mockResolvedValueOnce({
+        id: 'default',
+        guardEnabled: false,
+        guardAutoEnabled: false,
+        guardTriggerWindowMinutes: 5,
+        guardTriggerUniqueIpThreshold: 50,
+        whitelistOnlyEnabled: true,
+        guardTriggeredAt: null,
+        guardTriggeredReason: null,
+        createdAt: new Date(),
+        updatedAt: new Date()
+      });
+      mockPrisma.iPWhitelistEntry.findMany.mockResolvedValueOnce([]);
+
+      const recoveredDecision = await evaluatePublicRiskControl('203.0.113.99');
+      expect(recoveredDecision.whitelistOnlyBlocked).toBe(true);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('自动警戒查询数据库失败时不应崩溃且保留已有风控决策', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockPrisma.securityConfig.upsert.mockResolvedValue({
+      id: 'default',
+      guardEnabled: false,
+      guardAutoEnabled: true,
+      guardTriggerWindowMinutes: 5,
+      guardTriggerUniqueIpThreshold: 2,
+      whitelistOnlyEnabled: true,
+      guardTriggeredAt: null,
+      guardTriggeredReason: null,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
+    mockPrisma.iPWhitelistEntry.findMany.mockResolvedValue([]);
+    mockPrisma.accessLog.groupBy.mockRejectedValue(new Error('Database connection lost'));
+
+    try {
+      const decision = await evaluatePublicRiskControl('203.0.113.55');
+
+      expect(decision.whitelistOnlyBlocked).toBe(true);
+      expect(decision.guardLimited).toBe(false);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

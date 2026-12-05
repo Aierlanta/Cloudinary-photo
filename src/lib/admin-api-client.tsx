@@ -189,9 +189,32 @@ function createUnknownNodeStatuses(nodes: BackendNode[]): Record<string, NodeHea
   ]));
 }
 
+function areNodesEqual(a: BackendNode[], b: BackendNode[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].name !== b[i].name ||
+      a[i].baseUrl !== b[i].baseUrl
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function AdminApiProvider({ children }: { children: React.ReactNode }) {
   const [clientOrigin, setClientOrigin] = useState('');
-  const nodes = useMemo(() => parseBackendNodes(clientOrigin), [clientOrigin]);
+  const stableNodesRef = useRef<BackendNode[] | null>(null);
+  const nodes = useMemo(() => {
+    const nextNodes = parseBackendNodes(clientOrigin);
+    if (stableNodesRef.current && areNodesEqual(stableNodesRef.current, nextNodes)) {
+      return stableNodesRef.current;
+    }
+    stableNodesRef.current = nextNodes;
+    return nextNodes;
+  }, [clientOrigin]);
   const fallbackNode = useMemo(() => (
     getPreferredDefaultNode(nodes, clientOrigin)
   ), [clientOrigin, nodes]);
@@ -421,6 +444,8 @@ const FALLBACK_NODE: BackendNode = {
   baseUrl: ''
 };
 
+const FALLBACK_NODES: BackendNode[] = [FALLBACK_NODE];
+
 const FALLBACK_NODE_STATUSES: Record<string, NodeHealthStatus> = {
   [FALLBACK_NODE.id]: { nodeId: FALLBACK_NODE.id, status: 'unknown' }
 };
@@ -453,7 +478,7 @@ export function useAdminApi(): AdminApiContextValue {
   }
 
   return {
-    nodes: [FALLBACK_NODE],
+    nodes: FALLBACK_NODES,
     selectedNode: FALLBACK_NODE,
     selectedNodeId: FALLBACK_NODE.id,
     setSelectedNodeId: fallbackNoop,
