@@ -41,6 +41,8 @@ export default function BackupPage() {
   const [isCreatingBackup, setIsCreatingBackup] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
   const [isInitializing, setIsInitializing] = useState(false);
+  const [isUpdatingAutoBackup, setIsUpdatingAutoBackup] = useState(false);
+  const isOperationBusy = isCreatingBackup || isRestoring || isInitializing;
   const { toasts, removeToast, success: showSuccess, error: showError } = useToast();
 
   const formatShanghaiTime = (timeString: string | null): string => {
@@ -66,12 +68,12 @@ export default function BackupPage() {
   const fetchBackupStatus = useCallback(async () => {
     try {
       const response = await adminFetch('/api/admin/backup/status');
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (data.success) {
+      if (response.ok && data?.success) {
         setBackupStatus(data.data);
       } else {
-        showError(tRef.current.adminBackup.getStatusFailed);
+        showError(data?.error?.message || data?.message || tRef.current.adminBackup.getStatusFailed);
       }
     } catch {
       showError(tRef.current.adminBackup.networkError);
@@ -81,19 +83,20 @@ export default function BackupPage() {
   }, [adminFetch, showError]);
 
   const createBackup = async () => {
+    if (isOperationBusy) return;
     setIsCreatingBackup(true);
 
     try {
       const response = await adminFetch('/api/admin/backup/create', {
         method: 'POST'
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (data.success) {
+      if (response.ok && data?.success) {
         showSuccess(t.adminBackup.backupCreated);
         await fetchBackupStatus();
       } else {
-        showError(data.message || t.adminBackup.backupCreateFailed);
+        showError(data?.error?.message || data?.message || t.adminBackup.backupCreateFailed);
       }
     } catch {
       showError(t.adminBackup.networkError);
@@ -103,6 +106,7 @@ export default function BackupPage() {
   };
 
   const restoreBackup = async () => {
+    if (isOperationBusy) return;
     if (!confirm(t.adminBackup.restoreConfirm)) {
       return;
     }
@@ -117,13 +121,13 @@ export default function BackupPage() {
         },
         body: JSON.stringify({ confirm: true })
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (data.success) {
+      if (response.ok && data?.success) {
         showSuccess(t.adminBackup.dataRestored);
         await fetchBackupStatus();
       } else {
-        showError(data.message || t.adminBackup.dataRestoreFailed);
+        showError(data?.error?.message || data?.message || t.adminBackup.dataRestoreFailed);
       }
     } catch {
       showError(t.adminBackup.networkError);
@@ -133,18 +137,20 @@ export default function BackupPage() {
   };
 
   const initializeBackupDatabase = async () => {
+    if (isOperationBusy) return;
     setIsInitializing(true);
 
     try {
       const response = await adminFetch('/api/admin/backup/init', {
         method: 'POST'
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (data.success) {
+      if (response.ok && data?.success) {
         showSuccess(t.adminBackup.backupDbInitialized);
+        await fetchBackupStatus();
       } else {
-        showError(data.message || t.adminBackup.backupDbInitFailed);
+        showError(data?.error?.message || data?.message || t.adminBackup.backupDbInitFailed);
       }
     } catch {
       showError(t.adminBackup.networkError);
@@ -154,6 +160,8 @@ export default function BackupPage() {
   };
 
   const updateAutoBackupSetting = async (enabled: boolean) => {
+    if (isUpdatingAutoBackup) return;
+    setIsUpdatingAutoBackup(true);
     try {
       const response = await adminFetch('/api/admin/backup/settings', {
         method: 'POST',
@@ -162,16 +170,18 @@ export default function BackupPage() {
         },
         body: JSON.stringify({ isAutoBackupEnabled: enabled })
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (data.success) {
+      if (response.ok && data?.success) {
         setBackupStatus(prev => prev ? { ...prev, isAutoBackupEnabled: enabled } : null);
         showSuccess(t.adminBackup.settingsUpdated);
       } else {
-        showError(data.message || t.adminBackup.settingsUpdateFailed);
+        showError(data?.error?.message || data?.message || t.adminBackup.settingsUpdateFailed);
       }
     } catch {
       showError(t.adminBackup.networkError);
+    } finally {
+      setIsUpdatingAutoBackup(false);
     }
   };
 
@@ -213,7 +223,7 @@ export default function BackupPage() {
           <button
             type="button"
             onClick={createBackup}
-            disabled={isCreatingBackup}
+            disabled={isOperationBusy}
             className={cn(styles.btn, styles.btnPink)}
           >
             <BackupSprite kind="action-create" className="admin-backup-action-artwork" />
@@ -235,6 +245,7 @@ export default function BackupPage() {
               <input
                 type="checkbox"
                 checked={backupStatus?.isAutoBackupEnabled || false}
+                disabled={isUpdatingAutoBackup}
                 onChange={(event) => updateAutoBackupSetting(event.target.checked)}
               />
               <span />
@@ -267,13 +278,13 @@ export default function BackupPage() {
       </section>
 
       <section className="admin-backup-action-row" aria-label={t.adminBackup.backupOperations}>
-        <button type="button" className={cn(styles.btn, styles.btnPink)} onClick={createBackup} disabled={isCreatingBackup}>
+        <button type="button" className={cn(styles.btn, styles.btnPink)} onClick={createBackup} disabled={isOperationBusy}>
           <BackupSprite kind="action-create" className="admin-backup-action-artwork" /> {isCreatingBackup ? t.adminBackup.creating : t.adminBackup.createBackup}
         </button>
-        <button type="button" className={cn(styles.btn, styles.btnLavender)} onClick={initializeBackupDatabase} disabled={isInitializing}>
+        <button type="button" className={cn(styles.btn, styles.btnLavender)} onClick={initializeBackupDatabase} disabled={isOperationBusy}>
           <BackupSprite kind="action-initialize" className="admin-backup-action-artwork" /> {isInitializing ? t.adminBackup.initializing : t.adminBackup.initializeBackupDb}
         </button>
-        <button type="button" className={cn(styles.btn, styles.btnGhost)} onClick={fetchBackupStatus}>
+        <button type="button" className={cn(styles.btn, styles.btnGhost)} onClick={fetchBackupStatus} disabled={isOperationBusy}>
           <BackupSprite kind="action-refresh" className="admin-backup-action-artwork" /> {t.common.refresh}
         </button>
       </section>
@@ -288,7 +299,7 @@ export default function BackupPage() {
                 <tr key={backup.id}>
                   <td>{backup.name}</td><td>{backup.size}</td><td>{backup.time}</td>
                   <td><span className={backup.status === 'success' ? styles.pillMint : styles.pillPink}>{backup.status === 'success' ? t.adminBackup.success : t.adminBackup.failed}</span></td>
-                  <td><button type="button" onClick={restoreBackup} disabled={isRestoring}>{isRestoring ? t.adminBackup.restoring : t.adminBackup.restoreFromBackup}</button></td>
+                  <td><button type="button" onClick={restoreBackup} disabled={isOperationBusy}>{isRestoring ? t.adminBackup.restoring : t.adminBackup.restoreFromBackup}</button></td>
                 </tr>
               )) : <tr><td colSpan={5} className="admin-backup-empty">{t.adminUi.noBackupsYet}</td></tr>}
             </tbody>
@@ -366,7 +377,7 @@ export default function BackupPage() {
             <button
               type="button"
               onClick={restoreBackup}
-              disabled={isRestoring}
+              disabled={isOperationBusy}
               className={cn(styles.btn, styles.btnLavender, 'w-full justify-center')}
             >
               {isRestoring ? t.adminBackup.restoring : t.adminBackup.restoreFromBackup}
@@ -388,6 +399,7 @@ export default function BackupPage() {
               <input
                 type="checkbox"
                 checked={backupStatus?.isAutoBackupEnabled || false}
+                disabled={isUpdatingAutoBackup}
                 onChange={(e) => updateAutoBackupSetting(e.target.checked)}
                 className="sr-only"
               />

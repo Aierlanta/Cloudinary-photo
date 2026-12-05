@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 export interface BackendNode {
   id: string;
@@ -50,6 +50,52 @@ interface AdminApiContextValue {
 
 const AUTH_TOKEN_KEY = 'adminToken';
 const SELECTED_NODE_KEY = 'admin-selected-node-id';
+const NODE_PROBE_TIMEOUT_MS = 10_000;
+
+function fetchWithOptionalTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs?: number
+): Promise<Response> {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fetch(url, init);
+  }
+
+  const controller = new AbortController();
+  const externalSignal = init.signal;
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+      return fetch(url, { ...init, signal: controller.signal });
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, timeoutMs);
+
+  return fetch(url, { ...init, signal: controller.signal })
+    .catch((error) => {
+      if (timedOut && error instanceof Error && error.name === 'AbortError') {
+        throw new DOMException('Request timed out', 'TimeoutError');
+      }
+      throw error;
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    });
+}
 
 const AdminApiContext = createContext<AdminApiContextValue | null>(null);
 
@@ -153,24 +199,50 @@ export function AdminApiProvider({ children }: { children: React.ReactNode }) {
   const [authToken, setAuthTokenState] = useState<string | null>(null);
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeHealthStatus>>(() => createUnknownNodeStatuses(nodes));
 
-  useEffect(() => {
-    setClientOrigin(getCurrentOrigin());
-  }, []);
+  // Keep refs synced synchronously so fetchNode / adminFetch do not change
+  // identity during initial clientOrigin/authToken hydration (prevents 2-4x
+  // duplicate fetches on mount).
+  const authTokenRef = useRef<string | null>(
+    typeof window !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null
+  );
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
+    const origin = getCurrentOrigin();
+    const resolvedNodes = parseBackendNodes(origin);
+    const resolvedFallback = getPreferredDefaultNode(resolvedNodes, origin);
     const storedNodeId = localStorage.getItem(getSelectedNodeStorageKey());
-    if (storedNodeId && nodes.some((node) => node.id === storedNodeId)) {
-      setSelectedNodeIdState(storedNodeId);
-    } else {
-      setSelectedNodeIdState(fallbackNode.id);
-    }
-    setAuthTokenState(localStorage.getItem(AUTH_TOKEN_KEY));
-  }, [fallbackNode.id, nodes]);
+    const storedToken = localStorage.getItem(AUTH_TOKEN_KEY);
+
+    authTokenRef.current = storedToken;
+    hydratedRef.current = true;
+
+    setClientOrigin((prev) => (prev === origin ? prev : origin));
+    setSelectedNodeIdState((prev) => {
+      const next = storedNodeId && resolvedNodes.some((node) => node.id === storedNodeId)
+        ? storedNodeId
+        : resolvedFallback.id;
+      return prev === next ? prev : next;
+    });
+    setAuthTokenState((prev) => (prev === storedToken ? prev : storedToken));
+  }, []);
 
   const selectedNode = nodes.find((node) => node.id === selectedNodeId) || fallbackNode;
   const nodeById = useMemo(() => {
     return new Map(nodes.map((node) => [node.id, node]));
   }, [nodes]);
+
+  const nodesRef = useRef(nodes);
+  const nodeByIdRef = useRef(nodeById);
+  const selectedNodeRef = useRef(selectedNode);
+  const fallbackNodeRef = useRef(fallbackNode);
+  nodesRef.current = nodes;
+  nodeByIdRef.current = nodeById;
+  selectedNodeRef.current = selectedNode;
+  fallbackNodeRef.current = fallbackNode;
+  if (hydratedRef.current) {
+    authTokenRef.current = authToken;
+  }
 
   const setSelectedNodeId = useCallback((nodeId: string) => {
     setSelectedNodeIdState(nodeId);
@@ -178,6 +250,8 @@ export function AdminApiProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setAuthToken = useCallback((token: string | null) => {
+    authTokenRef.current = token;
+    hydratedRef.current = true;
     setAuthTokenState(token);
     if (token) {
       localStorage.setItem(AUTH_TOKEN_KEY, token);
@@ -190,31 +264,43 @@ export function AdminApiProvider({ children }: { children: React.ReactNode }) {
 
   const buildNodeUrl = useCallback((nodeId: string, path: string) => {
     if (/^https?:\/\//i.test(path)) return path;
-    const node = nodeById.get(nodeId) || selectedNode || fallbackNode;
+    const node = nodeByIdRef.current.get(nodeId) || selectedNodeRef.current || fallbackNodeRef.current;
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-    return `${normalizeBaseUrl(node.baseUrl)}${normalizedPath}`;
-  }, [fallbackNode, nodeById, selectedNode]);
+    const base = normalizeBaseUrl(node.baseUrl || getCurrentOrigin());
+    return base ? `${base}${normalizedPath}` : normalizedPath;
+  }, []);
 
   const fetchNode = useCallback((nodeId: string, path: string, init: RequestInit = {}) => {
+    const token = authTokenRef.current ?? (typeof window !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null);
     return fetch(buildNodeUrl(nodeId, path), {
       ...init,
-      headers: mergeHeaders(init.headers, authToken),
+      headers: mergeHeaders(init.headers, token),
       credentials: 'same-origin'
     });
-  }, [authToken, buildNodeUrl]);
+  }, [buildNodeUrl]);
 
   const buildAdminUrl = useCallback((path: string) => {
-    return buildNodeUrl(selectedNode.id, path);
-  }, [buildNodeUrl, selectedNode.id]);
+    return buildNodeUrl(selectedNodeId, path);
+  }, [buildNodeUrl, selectedNodeId]);
 
   const adminFetch = useCallback((path: string, init: RequestInit = {}) => {
-    return fetchNode(selectedNode.id, path, init);
-  }, [fetchNode, selectedNode.id]);
+    return fetchNode(selectedNodeId, path, init);
+  }, [fetchNode, selectedNodeId]);
 
   const fetchAllNodes = useCallback(async <T = unknown,>(path: string, init: RequestInit = {}) => {
-    return Promise.all(nodes.map(async (node) => {
+    const currentNodes = nodesRef.current;
+    const token = authTokenRef.current ?? (typeof window !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null);
+    return Promise.all(currentNodes.map(async (node) => {
       try {
-        const response = await fetchNode(node.id, path, init);
+        const response = await fetchWithOptionalTimeout(
+          buildNodeUrl(node.id, path),
+          {
+            ...init,
+            headers: mergeHeaders(init.headers, token),
+            credentials: 'same-origin'
+          },
+          NODE_PROBE_TIMEOUT_MS
+        );
         let data: T | undefined;
         try {
           data = await response.json() as T;
@@ -237,13 +323,22 @@ export function AdminApiProvider({ children }: { children: React.ReactNode }) {
         };
       }
     }));
-  }, [fetchNode, nodes]);
+  }, [buildNodeUrl]);
 
   const refreshNodeStatuses = useCallback(async () => {
-    const results = await Promise.all(nodes.map(async (node) => {
+    const currentNodes = nodesRef.current;
+    const token = authTokenRef.current ?? (typeof window !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null);
+    const results = await Promise.all(currentNodes.map(async (node) => {
       const startedAt = performance.now();
       try {
-        const response = await fetchNode(node.id, '/api/status?mode=summary');
+        const response = await fetchWithOptionalTimeout(
+          buildNodeUrl(node.id, '/api/status?mode=summary'),
+          {
+            headers: mergeHeaders(undefined, token),
+            credentials: 'same-origin'
+          },
+          NODE_PROBE_TIMEOUT_MS
+        );
         const latencyMs = Math.round(performance.now() - startedAt);
         const data = await response.json().catch(() => null);
         const reportedStatus = data?.data?.status;
@@ -276,7 +371,7 @@ export function AdminApiProvider({ children }: { children: React.ReactNode }) {
     }));
 
     setNodeStatuses(Object.fromEntries(results));
-  }, [fetchNode, nodes]);
+  }, [buildNodeUrl]);
 
   useEffect(() => {
     setNodeStatuses((previous) => ({
@@ -320,45 +415,57 @@ export function AdminApiProvider({ children }: { children: React.ReactNode }) {
   return <AdminApiContext.Provider value={value}>{children}</AdminApiContext.Provider>;
 }
 
+const FALLBACK_NODE: BackendNode = {
+  id: 'local',
+  name: CURRENT_FRONTEND_NODE_NAME,
+  baseUrl: ''
+};
+
+const FALLBACK_NODE_STATUSES: Record<string, NodeHealthStatus> = {
+  [FALLBACK_NODE.id]: { nodeId: FALLBACK_NODE.id, status: 'unknown' }
+};
+
+const fallbackNoop = () => {};
+const fallbackAsyncNoop = async () => {};
+const fallbackBuildAdminUrl = (path: string) => path;
+const fallbackBuildNodeUrl = (_nodeId: string, path: string) => path;
+const fallbackAdminFetch = (path: string, init?: RequestInit) => fetch(path, init);
+const fallbackFetchNode = (_nodeId: string, path: string, init?: RequestInit) => fetch(path, init);
+const fallbackFetchAllNodes = async <T = unknown,>(path: string, init?: RequestInit) => {
+  try {
+    const response = await fetch(path, init);
+    let data: T | undefined;
+    try {
+      data = await response.json() as T;
+    } catch {
+      data = undefined;
+    }
+    return [{ node: FALLBACK_NODE, ok: response.ok, status: response.status, data, error: response.ok ? undefined : response.statusText }];
+  } catch (error) {
+    return [{ node: FALLBACK_NODE, ok: false, status: 0, error: error instanceof Error ? error.message : '网络错误' }];
+  }
+};
+
 export function useAdminApi(): AdminApiContextValue {
   const value = useContext(AdminApiContext);
   if (value) {
     return value;
   }
 
-  const fallbackNode = {
-    id: 'local',
-    name: CURRENT_FRONTEND_NODE_NAME,
-    baseUrl: getCurrentOrigin()
-  };
-
   return {
-    nodes: [fallbackNode],
-    selectedNode: fallbackNode,
-    selectedNodeId: fallbackNode.id,
-    setSelectedNodeId: () => {},
-    nodeStatuses: { [fallbackNode.id]: { nodeId: fallbackNode.id, status: 'unknown' } },
-    refreshNodeStatuses: async () => {},
+    nodes: [FALLBACK_NODE],
+    selectedNode: FALLBACK_NODE,
+    selectedNodeId: FALLBACK_NODE.id,
+    setSelectedNodeId: fallbackNoop,
+    nodeStatuses: FALLBACK_NODE_STATUSES,
+    refreshNodeStatuses: fallbackAsyncNoop,
     authToken: typeof window !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : null,
-    setAuthToken: () => {},
-    clearAuthToken: () => {},
-    buildAdminUrl: (path: string) => path,
-    buildNodeUrl: (_nodeId: string, path: string) => path,
-    adminFetch: (path: string, init?: RequestInit) => fetch(path, init),
-    fetchNode: (_nodeId: string, path: string, init?: RequestInit) => fetch(path, init),
-    fetchAllNodes: async <T = unknown,>(path: string, init?: RequestInit) => {
-      try {
-        const response = await fetch(path, init);
-        let data: T | undefined;
-        try {
-          data = await response.json() as T;
-        } catch {
-          data = undefined;
-        }
-        return [{ node: fallbackNode, ok: response.ok, status: response.status, data, error: response.ok ? undefined : response.statusText }];
-      } catch (error) {
-        return [{ node: fallbackNode, ok: false, status: 0, error: error instanceof Error ? error.message : '网络错误' }];
-      }
-    }
+    setAuthToken: fallbackNoop,
+    clearAuthToken: fallbackNoop,
+    buildAdminUrl: fallbackBuildAdminUrl,
+    buildNodeUrl: fallbackBuildNodeUrl,
+    adminFetch: fallbackAdminFetch,
+    fetchNode: fallbackFetchNode,
+    fetchAllNodes: fallbackFetchAllNodes
   };
 }

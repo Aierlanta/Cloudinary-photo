@@ -59,8 +59,8 @@ export default function BannedIPManagement({ bannedIPs, onRefresh }: BannedIPMan
         setBanExpires('');
         onRefresh();
       } else {
-        const data = await response.json();
-        showError(t.adminSecurity.banFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.banFailed, data?.error?.message || `HTTP ${response.status}`);
       }
     } catch (error) {
       showError(t.adminSecurity.banFailed, String(error));
@@ -85,8 +85,8 @@ export default function BannedIPManagement({ bannedIPs, onRefresh }: BannedIPMan
         success(t.adminSecurity.unbanSuccess);
         onRefresh();
       } else {
-        const data = await response.json();
-        showError(t.adminSecurity.unbanFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.unbanFailed, data?.error?.message || `HTTP ${response.status}`);
       }
     } catch (error) {
       showError(t.adminSecurity.unbanFailed, String(error));

@@ -1,12 +1,18 @@
 'use client'
 
 import { StatusSprite } from "@/components/ui/admin-ui-sprites";
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useLocale } from '@/hooks/useLocale'
 import { cn } from '@/lib/utils'
-import { useTheme } from '@/hooks/useTheme'
 import { useAdminApi } from '@/lib/admin-api-client'
 import pageStyles from '../admin-pages.module.css'
+
+interface StorageProviderSummary {
+  id: string
+  name: string
+  description: string
+  isAvailable: boolean
+}
 
 interface SystemStatus {
   status: 'healthy' | 'degraded' | 'down'
@@ -69,44 +75,80 @@ interface SystemStatus {
 
 export default function SystemStatusPage() {
   const { t, locale } = useLocale();
-  const isLight = useTheme();
+  const tRef = useRef(t);
+  tRef.current = t;
   const { adminFetch } = useAdminApi();
   const [status, setStatus] = useState<SystemStatus | null>(null)
+  const [providers, setProviders] = useState<StorageProviderSummary[]>([])
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [autoRefresh, setAutoRefresh] = useState(true)
+  const [autoRefresh] = useState(true)
+  const inFlightRef = useRef(false)
+  const abortRef = useRef<AbortController | null>(null)
 
   const loadStatus = useCallback(async () => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    setRefreshing(true)
+
     try {
       setError(null)
-      const response = await adminFetch('/api/status?mode=full')
-      if (response.ok) {
-        const data = await response.json()
+      const [statusResponse, providersResponse] = await Promise.all([
+        adminFetch('/api/status?mode=full', { signal: controller.signal }),
+        adminFetch('/api/admin/storage/providers', { signal: controller.signal }).catch(() => null),
+      ])
+      if (controller.signal.aborted) return
+
+      if (providersResponse && providersResponse.ok) {
+        const providersData = await providersResponse.json().catch(() => null)
+        if (Array.isArray(providersData?.data?.providers)) {
+          setProviders(providersData.data.providers)
+        }
+      }
+
+      if (statusResponse.ok) {
+        const data = await statusResponse.json()
         if (data.success) {
           setStatus(data.data)
         } else {
-          setError(t.adminStatus.loadFailedFormat)
+          setError(tRef.current.adminStatus.loadFailedFormat)
         }
       } else {
-        setError(`${t.adminStatus.loadFailedHttp} ${response.status}`)
+        setError(`${tRef.current.adminStatus.loadFailedHttp} ${statusResponse.status}`)
       }
-    } catch (error) {
-      console.error('加载系统状态失败:', error)
-      setError(t.adminStatus.loadFailedNetwork)
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return
+      console.error('加载系统状态失败:', err)
+      setError(tRef.current.adminStatus.loadFailedNetwork)
     } finally {
-      setLoading(false)
+      inFlightRef.current = false
+      if (!controller.signal.aborted) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
-  }, [adminFetch, t])
+  }, [adminFetch])
 
   useEffect(() => {
-    loadStatus()
+    void loadStatus()
+    return () => {
+      abortRef.current?.abort()
+    }
   }, [loadStatus])
 
   useEffect(() => {
-    if (autoRefresh) {
-      const interval = setInterval(loadStatus, 30000) // 30秒刷新一次
-      return () => clearInterval(interval)
-    }
+    if (!autoRefresh) return
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return
+      }
+      void loadStatus()
+    }, 30000) // 30秒刷新一次，隐藏标签页时暂停
+    return () => clearInterval(interval)
   }, [autoRefresh, loadStatus])
 
   const formatUptime = (seconds: number) => {
@@ -185,10 +227,14 @@ export default function SystemStatusPage() {
 
   if (!status) return null
 
-  const memoryUsed = Math.round((status.performance.memoryUsage?.used || 0) / 1024 / 1024)
-  const memoryTotal = Math.max(1, Math.round((status.performance.memoryUsage?.total || 0) / 1024 / 1024))
+  const rawUsed = status.performance.memoryUsage?.used || 0
+  const rawTotal = status.performance.memoryUsage?.total || 0
+  const memoryUsed = rawUsed > 1024 * 1024 ? Math.round(rawUsed / 1024 / 1024) : Math.round(rawUsed)
+  const memoryTotal = Math.max(1, rawTotal > 1024 * 1024 ? Math.round(rawTotal / 1024 / 1024) : Math.round(rawTotal))
   const memoryPercent = Math.min(100, Math.round((memoryUsed / memoryTotal) * 100))
   const checkedAt = new Date(status.timestamp).toLocaleTimeString(locale === 'zh' ? 'zh-CN' : 'en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  const tgstateProvider = providers.find((p) => p.id === 'tgstate')
+  const telegramProvider = providers.find((p) => p.id === 'telegram')
 
   return (
     <div className={`${pageStyles.page} admin-status-page`}>
@@ -197,8 +243,8 @@ export default function SystemStatusPage() {
           <span>{t.adminStatus.systemStatus}</span>
           <StatusSprite kind="shield" className="admin-status-artwork" />
         </h1>
-        <button type="button" onClick={loadStatus} className={cn(pageStyles.btn, pageStyles.btnLavender)}>
-          <span className="admin-status-refresh" aria-hidden="true" />
+        <button type="button" onClick={loadStatus} disabled={refreshing} className={cn(pageStyles.btn, pageStyles.btnLavender)}>
+          <span className={cn("admin-status-refresh", refreshing && "is-spinning")} aria-hidden="true" />
           {t.common.refresh}
         </button>
       </header>
@@ -235,7 +281,32 @@ export default function SystemStatusPage() {
           <h2>{t.adminUi.storageProviders}</h2>
           <div className={pageStyles.statusProviderList}>
             <div><StatusSprite kind="shield" className="admin-status-artwork" /><span><strong>Cloudinary</strong><small>{status.services.cloudinary.responseTime ?? 0}ms {t.adminStatus.responseTime}</small></span><b className={status.services.cloudinary.healthy ? pageStyles.providerHealthy : pageStyles.providerDisabled}>{status.services.cloudinary.healthy ? t.adminStatus.healthy : t.adminStatus.disabled}</b></div>
-            <div><StatusSprite kind="server" className="admin-status-artwork" /><span><strong>TgState</strong><small>{status.services.database.responseTime ?? 0}ms {t.adminStatus.responseTime}</small></span><b className={status.services.database.healthy ? pageStyles.providerHealthy : pageStyles.providerDisabled}>{status.services.database.healthy ? t.adminStatus.healthy : t.adminStatus.disabled}</b></div>
+            <div>
+              <StatusSprite kind="server" className="admin-status-artwork" />
+              <span>
+                <strong>TgState</strong>
+                <small>
+                  {tgstateProvider
+                    ? (tgstateProvider.isAvailable ? t.adminStatus.enabled : t.adminStatus.notConfigured)
+                    : t.adminStatus.unknown}
+                </small>
+              </span>
+              <b className={tgstateProvider?.isAvailable ? pageStyles.providerHealthy : pageStyles.providerDisabled}>
+                {tgstateProvider?.isAvailable ? t.adminStatus.healthy : t.adminStatus.disabled}
+              </b>
+            </div>
+            {telegramProvider ? (
+              <div>
+                <StatusSprite kind="shield" className="admin-status-artwork" />
+                <span>
+                  <strong>Telegram</strong>
+                  <small>{telegramProvider.isAvailable ? t.adminStatus.enabled : t.adminStatus.notConfigured}</small>
+                </span>
+                <b className={telegramProvider.isAvailable ? pageStyles.providerHealthy : pageStyles.providerDisabled}>
+                  {telegramProvider.isAvailable ? t.adminStatus.healthy : t.adminStatus.disabled}
+                </b>
+              </div>
+            ) : null}
             <div><StatusSprite kind="calendar" className="admin-status-artwork" /><span><strong>{t.adminStatus.apiService}</strong><small>{status.services.api.parametersCount ?? 0} {t.adminUi.configuredParameters}</small></span><b className={status.services.api.enabled ? pageStyles.providerHealthy : pageStyles.providerDisabled}>{status.services.api.enabled ? t.adminStatus.healthy : t.adminStatus.disabled}</b></div>
           </div>
         </article>

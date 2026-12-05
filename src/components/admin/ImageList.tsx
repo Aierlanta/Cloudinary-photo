@@ -2,7 +2,6 @@
 
 import { useState, useRef, useEffect } from "react";
 import {
-  generateThumbnailUrl,
   generateThumbnailUrlForImage,
   getImageUrls,
   isTgStateImage,
@@ -12,7 +11,6 @@ import { GallerySprite } from "@/components/ui/admin-ui-sprites";
 import SmartImage from "@/components/ui/SmartImage";
 import { useToast } from "@/hooks/useToast";
 import { ToastContainer } from "@/components/ui/Toast";
-import { useImageCachePrewarming } from "@/hooks/useImageCachePrewarming";
 import { useLocale } from "@/hooks/useLocale";
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/hooks/useTheme";
@@ -364,7 +362,9 @@ function ImagePreviewModal({ image, groups, onClose, onSuccess, onError }: Image
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      window.URL.revokeObjectURL(downloadUrl);
+      setTimeout(() => {
+        window.URL.revokeObjectURL(downloadUrl);
+      }, 1000);
     } catch (error) {
       console.error("Download failed:", error);
       onError(
@@ -674,16 +674,7 @@ export default function ImageList({ images, groups, loading, onDeleteImage, onBu
   const [bulkMode, setBulkMode] = useState(false);
   const [bulkGroupId, setBulkGroupId] = useState<string>("");
   const [isGroupPickerOpen, setIsGroupPickerOpen] = useState(false);
-  const [hoveredImageId, setHoveredImageId] = useState<string | null>(null);
   const { toasts, success, error: showToastError, removeToast } = useToast();
-
-  useImageCachePrewarming(images, {
-    enabled: true,
-    maxImages: 8,
-    delay: 3000,
-    onIdle: true,
-    thumbnailSize: 300,
-  });
 
   const formatDate = (dateString: string) => new Date(dateString).toLocaleDateString(locale === "zh" ? "zh-CN" : "en-US");
   const getGroupName = (groupId?: string) => groups.find((g) => g.id === groupId)?.name || t.adminImages.unassigned;
@@ -749,16 +740,14 @@ export default function ImageList({ images, groups, loading, onDeleteImage, onBu
      if (onUpdateImage) onUpdateImage(imageId, updates);
   };
 
-  if (loading) return <div className="p-8 text-center">{t.common.loading}</div>;
-  if (!images?.length) return <div className="p-8 text-center text-muted-foreground">{t.adminImages.noImagesFound}</div>;
-
-  const allImagesSelected = selectedImages.size === images.length;
+  const allImagesSelected = images.length > 0 && selectedImages.size === images.length;
   const hasSelectedImages = selectedImages.size > 0;
 
   // --- V3 Layout (Flat Design) ---
   return (
       <div className="admin-gallery-list space-y-4">
-        {bulkMode ? (
+        {!loading && images.length > 0 ? (
+        bulkMode ? (
           <div className="admin-gallery-list-toolbar is-bulk-active flex justify-between items-center">
             <div className="flex items-center gap-2">
               <span className="admin-gallery-selection-count" aria-live="polite">
@@ -835,7 +824,8 @@ export default function ImageList({ images, groups, loading, onDeleteImage, onBu
               </button>
             </div>
           </div>
-        )}
+        )
+        ) : null}
 
         {/* Loading State */}
         {loading ? (
@@ -857,7 +847,7 @@ export default function ImageList({ images, groups, loading, onDeleteImage, onBu
               ? "bg-gray-50 border-gray-300 text-gray-600"
               : "bg-gray-700 border-gray-600 text-gray-400"
           )}>
-            <p>{t.adminGroups.noImagesInGroup}</p>
+            <p>{t.adminImages.noImagesFound}</p>
           </div>
         ) : (
           <div className="admin-gallery-grid grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
@@ -865,15 +855,13 @@ export default function ImageList({ images, groups, loading, onDeleteImage, onBu
               <div
                 key={image.id}
                 className={cn(
-                  "admin-gallery-card border overflow-hidden transition-colors relative",
+                  "group admin-gallery-card border overflow-hidden transition-colors relative",
                   bulkMode && "is-bulk-mode",
                   bulkMode && selectedImages.has(image.id) && "is-selected",
                   !bulkMode && (isLight
                     ? "bg-white border-gray-300 hover:bg-gray-50"
                     : "bg-gray-800 border-gray-600 hover:bg-gray-700")
                 )}
-                onMouseEnter={() => !bulkMode && setHoveredImageId(image.id)}
-                onMouseLeave={() => setHoveredImageId(null)}
               >
                 <div className={cn(
                   "admin-gallery-photo aspect-square relative",
@@ -913,14 +901,16 @@ export default function ImageList({ images, groups, loading, onDeleteImage, onBu
                       </button>
                     </>
                   ) : null}
-                  {!bulkMode && hoveredImageId === image.id && (
+                  {!bulkMode && (
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         handleDeleteSingleImage(image.id, image.title || image.publicId);
                       }}
                       className={cn(
                         "absolute top-2 right-2 p-2 rounded-full transition-all z-10",
+                        "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
                         "hover:scale-110 active:scale-95",
                         isLight
                           ? "bg-red-500 text-white hover:bg-red-600 shadow-lg"

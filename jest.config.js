@@ -25,9 +25,13 @@ const customJestConfig = {
     {
       displayName: 'client',
       testEnvironment: 'jest-environment-jsdom',
-      testMatch: ['<rootDir>/src/**/*.test.{js,jsx,ts,tsx}'],
+      testMatch: ['**/src/**/*.test.{js,jsx,ts,tsx}'],
+      testPathIgnorePatterns: ['<rootDir>/.next/', '<rootDir>/node_modules/'],
       setupFilesAfterEnv: ['<rootDir>/jest.setup.js'],
       moduleNameMapper: {
+        '^.+\\.module\\.(css|sass|scss)$': require.resolve('next/dist/build/jest/object-proxy.js'),
+        '^.+\\.(css|sass|scss)$': require.resolve('next/dist/build/jest/__mocks__/styleMock.js'),
+        '^.+\\.(png|jpg|jpeg|gif|webp|avif|ico|bmp|svg)$': require.resolve('next/dist/build/jest/__mocks__/fileMock.js'),
         '^@/(.*)$': '<rootDir>/src/$1',
       },
       transform: {
@@ -50,9 +54,13 @@ const customJestConfig = {
     {
       displayName: 'server',
       testEnvironment: 'node',
-      testMatch: ['<rootDir>/tests/**/*.integration.test.{js,ts}'],
+      testMatch: ['**/tests/**/*.integration.test.{js,ts}'],
+      testPathIgnorePatterns: ['<rootDir>/.next/', '<rootDir>/node_modules/'],
       setupFilesAfterEnv: ['<rootDir>/jest.setup.server.js'],
       moduleNameMapper: {
+        '^.+\\.module\\.(css|sass|scss)$': require.resolve('next/dist/build/jest/object-proxy.js'),
+        '^.+\\.(css|sass|scss)$': require.resolve('next/dist/build/jest/__mocks__/styleMock.js'),
+        '^.+\\.(png|jpg|jpeg|gif|webp|avif|ico|bmp|svg)$': require.resolve('next/dist/build/jest/__mocks__/fileMock.js'),
         '^@/(.*)$': '<rootDir>/src/$1',
       },
       transform: {

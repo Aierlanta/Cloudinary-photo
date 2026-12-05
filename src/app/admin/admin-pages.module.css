@@ -5895,7 +5895,16 @@
   border-right-color: transparent;
   border-radius: 50%;
   filter: drop-shadow(0 2px 2px rgba(31, 20, 45, 0.3));
-  animation: status-refresh-spin 3s linear infinite;
+}
+
+.page:global(.admin-status-page) :global(.admin-status-refresh.is-spinning) {
+  animation: status-refresh-spin 1.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page:global(.admin-status-page) :global(.admin-status-refresh.is-spinning) {
+    animation: none;
+  }
 }
 
 .page:global(.admin-status-page) :global(.admin-status-refresh::after) {

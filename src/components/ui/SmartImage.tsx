@@ -76,6 +76,7 @@ export default function SmartImage({
     }
   };
 
+  const hasObjectFitClass = /\bobject-(?:contain|cover|fill|none|scale-down)\b/.test(className);
   const sharedClassName = `${className} transition-opacity duration-300 ${
     isLoaded && !hasError ? "opacity-100" : "opacity-0"
   } ${onClick ? "cursor-pointer" : ""}`;
@@ -91,6 +92,17 @@ export default function SmartImage({
         (() => {
           const resolvedWidth = width ? `${width}px` : "100%";
           const resolvedHeight = height ? `${height}px` : "100%";
+          const nativeStyle = fill
+            ? {
+                width: "100%",
+                height: "100%",
+                ...(hasObjectFitClass ? {} : { objectFit: "cover" as const }),
+              }
+            : {
+                width: resolvedWidth,
+                height: resolvedHeight,
+                ...(hasObjectFitClass ? {} : { objectFit: "cover" as const }),
+              };
           return (
         <img
           src={src}
@@ -98,14 +110,11 @@ export default function SmartImage({
           referrerPolicy="no-referrer"
           className={sharedClassName}
           loading={priority ? "eager" : "lazy"}
+          decoding="async"
           onClick={onClick}
           onLoad={handleLoad}
           onError={handleNativeError}
-          style={
-            fill
-              ? { objectFit: "cover", width: "100%", height: "100%" }
-              : { width: resolvedWidth, height: resolvedHeight, objectFit: "cover" }
-          }
+          style={nativeStyle}
         />
           );
         })()
@@ -134,7 +143,7 @@ function shouldUseNativeImage(src: string): boolean {
     return true;
   }
 
-  if (src.startsWith("/_next/image")) {
+  if (src.startsWith("/_next/image") || src.startsWith("blob:") || src.startsWith("data:")) {
     return true;
   }
 
@@ -145,15 +154,17 @@ function shouldUseNativeImage(src: string): boolean {
     const pathname = parsedUrl.pathname.toLowerCase();
     const hostname = parsedUrl.hostname.toLowerCase();
 
-    if (pathname.startsWith("/api/delivery/resolve")) {
+    if (
+      pathname.startsWith("/api/delivery/resolve") ||
+      pathname.startsWith("/api/telegram/image") ||
+      pathname.startsWith("/api/tgstate-proxy") ||
+      pathname.startsWith("/api/admin/images/") ||
+      pathname.startsWith("/d/")
+    ) {
       return true;
     }
 
-    if (pathname.startsWith("/api/telegram/image")) {
-      return true;
-    }
-
-    if (hostname === "api.telegram.org") {
+    if (hostname === "api.telegram.org" || hostname.includes("tgstate")) {
       return true;
     }
 

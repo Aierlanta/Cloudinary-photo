@@ -1,7 +1,7 @@
 'use client'
 
 import { ConfigSprite } from "@/components/ui/admin-ui-sprites";
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import ParameterModal from '@/components/admin/ParameterModal'
 import { useLocale } from '@/hooks/useLocale'
 import { cn } from '@/lib/utils'
@@ -107,17 +107,35 @@ interface CloudinaryUsageApiResponse {
   }
 }
 
+function generateSecureApiKey(byteLength = 24): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(byteLength)
+    crypto.getRandomValues(bytes)
+    let result = ''
+    for (let i = 0; i < bytes.length; i += 1) {
+      result += alphabet[bytes[i] % alphabet.length]
+    }
+    return result
+  }
+  return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15)
+}
+
 export default function ConfigPage() {
   const { t } = useLocale();
+  const tRef = useRef(t);
+  tRef.current = t;
   const isLight = useTheme();
   const { adminFetch, fetchAllNodes, selectedNode, nodes } = useAdminApi();
   const [config, setConfig] = useState<APIConfig | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [cloudinaryUsageByNode, setCloudinaryUsageByNode] = useState<Record<string, NodeCloudinaryUsageInfo>>({})
   const [groups, setGroups] = useState<Group[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [editingParameter, setEditingParameter] = useState<APIParameter | null>(null)
   const [showAddParameter, setShowAddParameter] = useState(false)
+  const testAbortRef = useRef<AbortController | null>(null)
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const [newParameter, setNewParameter] = useState<Partial<APIParameter>>({
     name: '',
@@ -155,6 +173,7 @@ const {
   })
 
   const loadConfig = useCallback(async () => {
+    setLoadError(null)
     try {
       const response = await adminFetch('/api/admin/config')
       if (response.ok) {
@@ -183,11 +202,14 @@ const {
         }
         setConfig(loadedConfig)
       } else {
-        setConfig(getDefaultConfig())
+        const errData = await response.json().catch(() => null)
+        setConfig(null)
+        setLoadError(errData?.error?.message || `${tRef.current.adminConfig.loadFailed} (HTTP ${response.status})`)
       }
     } catch (error) {
       console.error('加载配置失败:', error)
-      setConfig(getDefaultConfig())
+      setConfig(null)
+      setLoadError(error instanceof Error ? error.message : tRef.current.adminConfig.loadFailed)
     } finally {
       setLoading(false)
     }
@@ -317,12 +339,12 @@ const {
       })
 
       if (response.ok) {
-        const data = await response.json()
+        const data = await response.json().catch(() => ({}))
         showSuccess(data.message || t.adminConfig.saveSuccess)
         await loadConfig()
       } else {
-        const errorData = await response.json()
-        showError(errorData.error?.message || `${t.adminConfig.saveFailed} (${response.status}: ${response.statusText})`)
+        const errorData = await response.json().catch(() => null)
+        showError(errorData?.error?.message || `${t.adminConfig.saveFailed} (${response.status}: ${response.statusText})`)
       }
     } catch (error) {
       console.error('保存配置失败:', error)
@@ -516,12 +538,28 @@ const {
     return examples
   }
 
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      showSuccess(t.adminImages.copySuccess, t.adminImages.copySuccessMessage)
+    } catch {
+      showError(t.adminImages.copyFailed, t.adminImages.copyFailedMessage)
+    }
+  }
+
   const testApi = async () => {
     if (!testUrl) return
 
+    testAbortRef.current?.abort()
+    const controller = new AbortController()
+    testAbortRef.current = controller
+    const timeoutId = setTimeout(() => controller.abort(), 15_000)
+
     setTesting(true)
     try {
-      const response = await fetch(testUrl)
+      const response = await fetch(testUrl, { signal: controller.signal })
+      // 仅检查状态与响应头，主动取消主体流避免把整张大图读入内存
+      void response.body?.cancel?.().catch(() => {})
       setTestResult({
         status: response.status,
         statusText: response.statusText,
@@ -534,9 +572,17 @@ const {
         success: false
       })
     } finally {
+      clearTimeout(timeoutId)
+      if (testAbortRef.current === controller) {
+        testAbortRef.current = null
+      }
       setTesting(false)
     }
   }
+
+  useEffect(() => () => {
+    testAbortRef.current?.abort()
+  }, [])
 
   if (loading) {
     return (
@@ -558,14 +604,14 @@ const {
     );
   }
 
-  if (!config) {
+  if (loadError || !config) {
     return (
       <div className={cn(
-        "border p-6 rounded-lg",
+        "border p-6 rounded-lg space-y-4",
         pageStyles.surface
       )}>
         <h1 className={cn(
-          "text-2xl font-bold mb-4 rounded-lg",
+          "text-2xl font-bold rounded-lg",
           isLight ? "text-gray-900" : "text-gray-100"
         )}>
           {t.adminConfig.title}
@@ -574,8 +620,18 @@ const {
           "text-red-600 rounded-lg",
           isLight ? "text-red-600" : "text-red-400"
         )}>
-          {t.adminConfig.loadFailed}
+          {loadError || t.adminConfig.loadFailed}
         </p>
+        <button
+          type="button"
+          onClick={() => {
+            setLoading(true)
+            void loadConfig()
+          }}
+          className={cn(pageStyles.btn, pageStyles.btnPink)}
+        >
+          {t.adminStatus.retry}
+        </button>
       </div>
     );
   }
@@ -813,7 +869,7 @@ const {
                       type="button"
                       className={cn(pageStyles.btn, pageStyles.btnLavender)}
                       onClick={() => {
-                        const randomKey = Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15)
+                        const randomKey = generateSecureApiKey(24)
                         setConfig({ ...config, apiKey: randomKey })
                       }}
                     >
@@ -1185,7 +1241,7 @@ const {
                 <button
                   type="button"
                   className={cn(pageStyles.btn, pageStyles.btnGhost)}
-                  onClick={() => navigator.clipboard.writeText(generateApiUrl())}
+                  onClick={() => void copyText(generateApiUrl())}
                   aria-label={t.common.copy}
                 >
                   <ConfigSprite kind="action-copy" className="admin-config-action" />
@@ -1200,7 +1256,7 @@ const {
                     <strong title={example.label}>{example.label}</strong>
                     <div>
                       <code title={example.url}>{example.url}</code>
-                      <button type="button" aria-label={t.common.copy} onClick={() => navigator.clipboard.writeText(example.url)}>
+                      <button type="button" aria-label={t.common.copy} onClick={() => void copyText(example.url)}>
                         <ConfigSprite kind="action-copy" className="admin-config-action" />
                       </button>
                       <button type="button" aria-label="open" onClick={() => window.open(example.url, '_blank')}>

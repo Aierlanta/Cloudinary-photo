@@ -400,3 +400,313 @@ describe("ImageUpload 自定义外链导入 - 前后端联动", () => {
     expect(onUploadSuccess).not.toHaveBeenCalled();
   });
 });
+
+describe("ImageUpload 批量文件上传稳定性与重试保护", () => {
+  const originalFetch = global.fetch as typeof fetch | undefined;
+
+  const defaultProvidersResponse = {
+    data: {
+      providers: [
+        {
+          id: "cloudinary",
+          name: "Cloudinary",
+          description: "Cloudinary",
+          isAvailable: true,
+          features: [],
+        },
+      ],
+    },
+  };
+
+  function createMockImageResponse(name: string, index: number): Response {
+    return createJsonResponse({
+      data: {
+        image: {
+          id: `img_${index}`,
+          cloudinaryId: `cid_${index}`,
+          publicId: `pid_${index}`,
+          url: `https://example.com/${name}`,
+          secureUrl: `https://example.com/${name}`,
+          filename: name,
+          format: "png",
+          width: 100,
+          height: 100,
+          bytes: 128,
+          uploadedAt: new Date().toISOString(),
+          tags: [],
+        },
+      },
+    });
+  }
+
+  function createImageFile(name: string): File {
+    return new File(["fake-png-bytes"], name, { type: "image/png" });
+  }
+
+  function selectFiles(container: HTMLElement, files: File[]) {
+    const fileInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+    fireEvent.change(fileInput as HTMLInputElement, {
+      target: { files },
+    });
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch as any;
+  });
+
+  it("批量上传多张图片成功时，onUploadSuccess 仅按批次调用一次", async () => {
+    let uploadCalls = 0;
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/admin/storage/providers") {
+        return createJsonResponse(defaultProvidersResponse);
+      }
+      if (url === "/api/admin/swarm/config") {
+        return createSwarmConfigResponse();
+      }
+      if (url === "/api/admin/images") {
+        uploadCalls += 1;
+        return createMockImageResponse(`pic-${uploadCalls}.png`, uploadCalls);
+      }
+      throw new Error(`Unexpected fetch url: ${url}`);
+    }) as jest.Mock;
+
+    global.fetch = fetchMock as any;
+    const onUploadSuccess = jest.fn();
+
+    const { container } = render(
+      <ImageUpload groups={groups} onUploadSuccess={onUploadSuccess} />
+    );
+
+    selectFiles(container, [
+      createImageFile("a.png"),
+      createImageFile("b.png"),
+      createImageFile("c.png"),
+      createImageFile("d.png"),
+    ]);
+
+    const startBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(successMock).toHaveBeenCalledTimes(1);
+    });
+
+    expect(uploadCalls).toBe(4);
+    expect(onUploadSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("不可重试的 4xx 错误不触发网络重试且不二次包装错误信息", async () => {
+    let uploadCalls = 0;
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/admin/storage/providers") {
+        return createJsonResponse(defaultProvidersResponse);
+      }
+      if (url === "/api/admin/swarm/config") {
+        return createSwarmConfigResponse();
+      }
+      if (url === "/api/admin/images") {
+        uploadCalls += 1;
+        return createJsonResponse(
+          { error: { message: "不支持的文件格式" } },
+          false,
+          400
+        );
+      }
+      throw new Error(`Unexpected fetch url: ${url}`);
+    }) as jest.Mock;
+
+    global.fetch = fetchMock as any;
+    const onUploadSuccess = jest.fn();
+
+    const { container } = render(
+      <ImageUpload groups={groups} onUploadSuccess={onUploadSuccess} />
+    );
+
+    selectFiles(container, [createImageFile("bad.png")]);
+
+    const startBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    });
+    fireEvent.click(startBtn);
+
+    await waitFor(() => {
+      expect(errorMock).toHaveBeenCalledTimes(1);
+    });
+
+    // 400 为不可重试错误：必须只请求一次
+    expect(uploadCalls).toBe(1);
+    expect(onUploadSuccess).not.toHaveBeenCalled();
+
+    const expectedError = translations.adminImages.uploadFileFailed
+      .replace("{name}", "bad.png")
+      .replace("{message}", "不支持的文件格式");
+    const errorEl = await screen.findByText(expectedError);
+    expect(errorEl).toBeTruthy();
+    // 确认未发生双层包装
+    expect(errorEl.textContent?.match(/bad\.png/g)?.length).toBe(1);
+  });
+
+  it("遇到 429 响应时会读取 Retry-After 并在冷却后自动重试成功", async () => {
+    let uploadCalls = 0;
+    const callTimestamps: number[] = [];
+
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/admin/storage/providers") {
+        return createJsonResponse(defaultProvidersResponse);
+      }
+      if (url === "/api/admin/swarm/config") {
+        return createSwarmConfigResponse();
+      }
+      if (url === "/api/admin/images") {
+        uploadCalls += 1;
+        callTimestamps.push(Date.now());
+        if (uploadCalls === 1) {
+          return {
+            ok: false,
+            status: 429,
+            headers: {
+              get: (name: string) => (name.toLowerCase() === "retry-after" ? "1" : null),
+            },
+            json: jest.fn().mockResolvedValue({ error: { message: "Too Many Requests" } }),
+          } as unknown as Response;
+        }
+        return createMockImageResponse("rate-limited.png", 1);
+      }
+      throw new Error(`Unexpected fetch url: ${url}`);
+    }) as jest.Mock;
+
+    global.fetch = fetchMock as any;
+    const onUploadSuccess = jest.fn();
+
+    const { container } = render(
+      <ImageUpload groups={groups} onUploadSuccess={onUploadSuccess} />
+    );
+
+    selectFiles(container, [createImageFile("rate-limited.png")]);
+
+    const startBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    });
+    fireEvent.click(startBtn);
+
+    await waitFor(
+      () => {
+        expect(successMock).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 5000 }
+    );
+
+    expect(uploadCalls).toBe(2);
+    expect(callTimestamps[1] - callTimestamps[0]).toBeGreaterThanOrEqual(850);
+    expect(onUploadSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("上传请求挂起时点击取消按钮立即中止并恢复 UI 状态", async () => {
+    let aborted = false;
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/admin/storage/providers") {
+        return createJsonResponse(defaultProvidersResponse);
+      }
+      if (url === "/api/admin/swarm/config") {
+        return createSwarmConfigResponse();
+      }
+      if (url === "/api/admin/images") {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      throw new Error(`Unexpected fetch url: ${url}`);
+    }) as jest.Mock;
+
+    global.fetch = fetchMock as any;
+
+    const { container } = render(<ImageUpload groups={groups} />);
+    selectFiles(container, [createImageFile("hang.png")]);
+
+    const startBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    });
+    fireEvent.click(startBtn);
+
+    // 上传中应出现取消按钮
+    const cancelBtn = await screen.findByRole("button", {
+      name: translations.common.cancel,
+    });
+    fireEvent.click(cancelBtn);
+
+    // 取消后应中止请求并恢复为非上传态，允许重新开始上传
+    await waitFor(() => {
+      expect(aborted).toBe(true);
+      expect(
+        screen.queryByRole("button", { name: translations.common.cancel })
+      ).toBeNull();
+    });
+
+    const restartBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    }) as HTMLButtonElement;
+    expect(restartBtn.disabled).toBe(false);
+  });
+
+  it("请求超时后会自动终止并恢复重试按钮，避免永久卡死", async () => {
+    let uploadCalls = 0;
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/admin/storage/providers") {
+        return createJsonResponse(defaultProvidersResponse);
+      }
+      if (url === "/api/admin/swarm/config") {
+        return createSwarmConfigResponse();
+      }
+      if (url === "/api/admin/images") {
+        uploadCalls += 1;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      throw new Error(`Unexpected fetch url: ${url}`);
+    }) as jest.Mock;
+
+    global.fetch = fetchMock as any;
+
+    // 缩短单次请求超时时间便于测试验证超时恢复路径
+    const { container } = render(
+      <ImageUpload groups={groups} requestTimeoutMs={30} />
+    );
+    selectFiles(container, [createImageFile("timeout.png")]);
+
+    const startBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    });
+    fireEvent.click(startBtn);
+
+    // 经过初始尝试 + 重试超时后应退出上传态并启用单文件重试按钮
+    await waitFor(
+      () => {
+        const retryBtn = screen.getByRole("button", {
+          name: translations.adminImages.retry,
+        }) as HTMLButtonElement;
+        expect(retryBtn.disabled).toBe(false);
+      },
+      { timeout: 15000 }
+    );
+
+    expect(uploadCalls).toBe(4);
+  }, 20000);
+});

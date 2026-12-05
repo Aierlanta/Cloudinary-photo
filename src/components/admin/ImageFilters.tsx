@@ -93,7 +93,7 @@ export default function ImageFilters({
   };
 
   const hasActiveFilters =
-    filters.search || filters.groupId || filters.dateFrom || filters.dateTo;
+    filters.search || filters.groupId || filters.provider || filters.dateFrom || filters.dateTo;
 
   return (
       <div className="admin-gallery-filters">

@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, ReactNode } from 'react';
 import { getCurrentLocale, getTranslations, saveLocale, type Locale, type Translations } from '@/i18n';
 
 interface LocaleContextType {
@@ -23,27 +23,49 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const realLocale = getCurrentLocale(); // localStorage + 浏览器语言
 
-    setState({
-      locale: realLocale,
-      t: getTranslations(realLocale),
+    setState((prev) => {
+      if (prev.locale === realLocale) return prev;
+      return {
+        locale: realLocale,
+        t: getTranslations(realLocale),
+      };
     });
   }, []);
 
-  const changeLocale = (newLocale: Locale) => {
-    setState({
-      locale: newLocale,
-      t: getTranslations(newLocale),
+  const changeLocale = useCallback((newLocale: Locale) => {
+    setState((prev) => {
+      if (prev.locale === newLocale) return prev;
+      return {
+        locale: newLocale,
+        t: getTranslations(newLocale),
+      };
     });
     saveLocale(newLocale);
-  };
+  }, []);
 
-  const toggleLocale = () => {
-    const newLocale: Locale = state.locale === 'zh' ? 'en' : 'zh';
-    changeLocale(newLocale);
-  };
+  const toggleLocale = useCallback(() => {
+    setState((prev) => {
+      const newLocale: Locale = prev.locale === 'zh' ? 'en' : 'zh';
+      saveLocale(newLocale);
+      return {
+        locale: newLocale,
+        t: getTranslations(newLocale),
+      };
+    });
+  }, []);
+
+  const value = useMemo<LocaleContextType>(
+    () => ({
+      locale: state.locale,
+      t: state.t,
+      changeLocale,
+      toggleLocale,
+    }),
+    [state.locale, state.t, changeLocale, toggleLocale]
+  );
 
   return (
-    <LocaleContext.Provider value={{ locale: state.locale, t: state.t, changeLocale, toggleLocale }}>
+    <LocaleContext.Provider value={value}>
       {children}
     </LocaleContext.Provider>
   );

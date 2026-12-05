@@ -110,7 +110,7 @@ export function useAsyncError() {
 }
 
 export function PageErrorBoundary({ children }: { children: ReactNode }) {
-  return <ErrorBoundary fallback={<DefaultErrorFallback />}>{children}</ErrorBoundary>
+  return <ErrorBoundary>{children}</ErrorBoundary>
 }
 
 export function ComponentErrorBoundary({

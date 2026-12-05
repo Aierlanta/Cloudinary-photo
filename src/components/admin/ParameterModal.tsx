@@ -56,6 +56,8 @@ export default function ParameterModal({
   const { toasts, error: showError, removeToast } = useToast()
 
   useEffect(() => {
+    if (!isOpen) return
+    setNewValue('')
     if (parameter) {
       setFormData({
         ...parameter,
@@ -72,7 +74,7 @@ export default function ParameterModal({
         isEnabled: true
       })
     }
-  }, [parameter])
+  }, [isOpen, parameter])
 
   const handleSave = () => {
     if (!formData.name.trim()) {

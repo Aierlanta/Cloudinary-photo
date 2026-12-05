@@ -62,8 +62,8 @@ export default function RateLimitManagement({ rateLimits, onRefresh }: RateLimit
         setMaxTotal('');
         onRefresh();
       } else {
-        const data = await response.json();
-        showError(t.adminSecurity.setFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.setFailed, data?.error?.message || `HTTP ${response.status}`);
       }
     } catch (error) {
       showError(t.adminSecurity.setFailed, String(error));
@@ -88,8 +88,8 @@ export default function RateLimitManagement({ rateLimits, onRefresh }: RateLimit
         success(t.adminSecurity.removeRateLimitSuccess);
         onRefresh();
       } else {
-        const data = await response.json();
-        showError(t.adminSecurity.removeFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.removeFailed, data?.error?.message || `HTTP ${response.status}`);
       }
     } catch (error) {
       showError(t.adminSecurity.removeFailed, String(error));

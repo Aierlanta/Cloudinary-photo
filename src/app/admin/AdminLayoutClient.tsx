@@ -53,6 +53,7 @@ function AdminLayoutContent({
   const [isAuthenticated, setIsAuthenticated] = useState(initialIsAuthenticated)
   const [isLoading, setIsLoading] = useState(!initialIsAuthenticated)
   const [panelOpacity, setPanelOpacity] = useState(0.9)
+  const [panelOpacityHydrated, setPanelOpacityHydrated] = useState(false)
   const [subjectCastEnabled, setSubjectCastEnabled] = useState(false)
   const [subjectCastHydrated, setSubjectCastHydrated] = useState(false)
   const [theme, setTheme] = useState<Theme>(initialTheme)
@@ -66,6 +67,17 @@ function AdminLayoutContent({
 
     setTheme(prev => (prev === preference.theme ? prev : preference.theme))
     setIsManualTheme(prev => (prev === preference.isManual ? prev : preference.isManual))
+  }, [])
+
+  useEffect(() => {
+    const savedOpacity = localStorage.getItem('admin-panel-opacity')
+    if (savedOpacity) {
+      const parsed = parseFloat(savedOpacity)
+      if (Number.isFinite(parsed)) {
+        setPanelOpacity(parsed)
+      }
+    }
+    setPanelOpacityHydrated(true)
   }, [])
 
   useEffect(() => {
@@ -91,11 +103,6 @@ function AdminLayoutContent({
     }
 
     checkAuth()
-
-    const savedOpacity = localStorage.getItem('admin-panel-opacity')
-    if (savedOpacity) {
-      setPanelOpacity(parseFloat(savedOpacity))
-    }
   }, [adminFetch, authToken, initialIsAuthenticated])
 
   useEffect(() => {
@@ -105,13 +112,13 @@ function AdminLayoutContent({
   }, [])
 
   useEffect(() => {
-    if (typeof document === 'undefined') {
+    if (typeof document === 'undefined' || !panelOpacityHydrated) {
       return
     }
 
     document.documentElement.style.setProperty('--panel-opacity', panelOpacity.toString())
     localStorage.setItem('admin-panel-opacity', panelOpacity.toString())
-  }, [panelOpacity])
+  }, [panelOpacity, panelOpacityHydrated])
 
   useEffect(() => {
     if (typeof window === 'undefined' || !subjectCastHydrated) {

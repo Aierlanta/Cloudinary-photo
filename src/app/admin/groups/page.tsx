@@ -1,7 +1,7 @@
 'use client'
 
 import { GroupsSprite } from "@/components/ui/admin-ui-sprites";
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { useToast } from '@/hooks/useToast'
 import { ToastContainer } from '@/components/ui/Toast'
@@ -36,43 +36,42 @@ export default function GroupsPage() {
   const [submitting, setSubmitting] = useState(false)
   const { toasts, success, error: showError, removeToast } = useToast()
   const [totalImages, setTotalImages] = useState(0)
+  const summaryAbortRef = useRef<AbortController | null>(null)
 
-  useEffect(() => {
-    loadGroups()
-    loadTotalImages()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedNodeId])
-
-  const loadGroups = async () => {
+  const loadSummary = useCallback(async () => {
+    summaryAbortRef.current?.abort()
+    const controller = new AbortController()
+    summaryAbortRef.current = controller
     setLoading(true)
     try {
-      const response = await adminFetch('/api/admin/groups')
+      const response = await adminFetch('/api/admin/summary', {
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
       if (response.ok) {
         const data = await response.json()
-        setGroups(data.data?.groups || [])
+        const groupsData = data.data?.groups
+        setGroups(Array.isArray(groupsData) ? groupsData : [])
+        setTotalImages(data.data?.stats?.totalImages ?? 0)
       } else {
-        console.error('加载分组失败:', response.statusText)
+        console.error('加载分组概要失败:', response.statusText)
       }
     } catch (error) {
-      console.error('加载分组失败:', error)
+      if (error instanceof Error && error.name === 'AbortError') return
+      console.error('加载分组概要失败:', error)
     } finally {
-      setLoading(false)
-    }
-  }
-
-  const loadTotalImages = async () => {
-    try {
-      const response = await adminFetch('/api/admin/stats')
-      if (response.ok) {
-        const data = await response.json()
-        setTotalImages(data.data?.totalImages || 0)
-      } else {
-        console.error('加载总图片数失败:', response.statusText)
+      if (!controller.signal.aborted) {
+        setLoading(false)
       }
-    } catch (error) {
-      console.error('加载总图片数失败:', error)
     }
-  }
+  }, [adminFetch])
+
+  useEffect(() => {
+    void loadSummary()
+    return () => {
+      summaryAbortRef.current?.abort()
+    }
+  }, [loadSummary, selectedNodeId])
 
   const handleCreateGroup = async () => {
     if (!formData.name.trim()) {
@@ -92,8 +91,7 @@ export default function GroupsPage() {
       })
 
       if (response.ok) {
-        await loadGroups()
-        await loadTotalImages()
+        await loadSummary()
         setFormData({ name: '', description: '' })
         setShowCreateForm(false)
         success(t.adminGroups.createSuccess, t.adminGroups.createSuccess)
@@ -130,8 +128,7 @@ export default function GroupsPage() {
       })
 
       if (response.ok) {
-        await loadGroups()
-        await loadTotalImages()
+        await loadSummary()
         setEditingGroup(null)
         setFormData({ name: '', description: '' })
         success(t.adminGroups.updateSuccess)
@@ -163,10 +160,9 @@ export default function GroupsPage() {
       })
 
       if (response.ok) {
-        const data = await response.json()
-        success(t.adminGroups.deleteSuccess, data.data.message)
-        await loadGroups()
-        await loadTotalImages()
+        const data = await response.json().catch(() => ({}))
+        success(t.adminGroups.deleteSuccess, data.data?.message)
+        await loadSummary()
       } else {
         showError(t.adminGroups.deleteFailed, t.adminGroups.deleteFailed)
       }
@@ -213,7 +209,7 @@ export default function GroupsPage() {
           <p className={styles.heroSubtitle}>{t.adminGroups.description}</p>
         </div>
         <div className={styles.heroActions}>
-          <button type="button" className={cn(styles.btn, styles.btnLavender)} onClick={loadGroups}>
+          <button type="button" className={cn(styles.btn, styles.btnLavender)} onClick={() => void loadSummary()}>
             <GroupsSprite kind="action-refresh" className="admin-groups-action-artwork" />
             {t.common.refresh}
           </button>
@@ -359,7 +355,7 @@ export default function GroupsPage() {
                     className={cn(styles.btn, styles.btnGhost)}
                     style={{ padding: '8px 12px', fontSize: '0.8rem' }}
                   >
-                    View Images
+                    {t.adminNav.gallery}
                   </button>
                 </div>
               </article>

@@ -1,7 +1,7 @@
 "use client";
 
 import { GallerySprite } from "@/components/ui/admin-ui-sprites";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import ImageList from "@/components/admin/ImageList";
@@ -73,7 +73,6 @@ export default function GalleryPage() {
   const [groups, setGroups] = useState<Group[]>([]);
   const [loading, setLoading] = useState(true);
   const [totalImages, setTotalImages] = useState(0);
-  const [loadTime, setLoadTime] = useState(0);
 
   // 从 URL 参数中读取 groupId
   const urlGroupId = searchParams?.get("groupId") || "";
@@ -111,9 +110,13 @@ export default function GalleryPage() {
 
   // 加载分组列表
   useEffect(() => {
+    const controller = new AbortController();
     const loadGroups = async () => {
       try {
-        const response = await adminFetch("/api/admin/groups");
+        const response = await adminFetch("/api/admin/groups", {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
         if (response.ok) {
           const data = await response.json();
           const groupsData = data.data?.groups || [];
@@ -122,16 +125,18 @@ export default function GalleryPage() {
           console.error("加载分组失败:", response.statusText);
         }
       } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") return;
         console.error("加载分组失败:", error);
       }
     };
     loadGroups();
+    return () => controller.abort();
   }, [adminFetch, selectedNodeId]);
 
   // 加载图片列表
   useEffect(() => {
+    const controller = new AbortController();
     const loadImages = async () => {
-      const startTime = performance.now();
       setLoading(true);
       try {
         const params = new URLSearchParams();
@@ -146,34 +151,49 @@ export default function GalleryPage() {
         params.append("sortBy", filters.sortBy);
         params.append("sortOrder", filters.sortOrder);
 
-        const response = await adminFetch(`/api/admin/images?${params}`);
+        const response = await adminFetch(`/api/admin/images?${params}`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
         if (response.ok) {
           const data = await response.json();
           const imagesData = data.data?.images;
-          setImages(imagesData?.data || []);
-          setTotalImages(imagesData?.total || 0);
+          const nextImages: Image[] = imagesData?.data || [];
+          const nextTotal: number = imagesData?.total || 0;
+          const nextTotalPages = Math.max(1, Math.ceil(nextTotal / filters.limit));
+
+          if (nextImages.length === 0 && nextTotal > 0 && filters.page > nextTotalPages) {
+            setTotalImages(nextTotal);
+            setFilters((prev) => ({ ...prev, page: nextTotalPages }));
+            return;
+          }
+
+          setImages(nextImages);
+          setTotalImages(nextTotal);
         } else {
           console.error("加载图片失败:", response.statusText);
         }
       } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") return;
         console.error("加载图片失败:", error);
       } finally {
-        const endTime = performance.now();
-        setLoadTime(Math.round(endTime - startTime));
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     };
 
     loadImages();
+    return () => controller.abort();
   }, [adminFetch, selectedNodeId, filters]);
 
-  const handleFilterChange = (newFilters: Partial<FilterState>) => {
+  const handleFilterChange = useCallback((newFilters: Partial<FilterState>) => {
     setFilters((prev) => ({
       ...prev,
       ...newFilters,
       page: newFilters.page !== undefined ? newFilters.page : 1,
     }));
-  };
+  }, []);
 
   const handleDeleteImage = async (imageId: string) => {
     try {
@@ -293,8 +313,12 @@ export default function GalleryPage() {
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `gallery-page-${filters.page}.csv`;
+    document.body.appendChild(anchor);
     anchor.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(anchor);
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+    }, 1000);
   };
 
   return (
@@ -360,7 +384,7 @@ export default function GalleryPage() {
           onBulkUpdate={handleBulkUpdate}
         />
 
-        {images.length > 0 && (
+        {(images.length > 0 || (totalImages > 0 && filters.page > 1)) && (
           <nav className="admin-gallery-pagination" aria-label={t.adminUi.galleryPagination}>
             <button
               type="button"

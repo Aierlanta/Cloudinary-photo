@@ -1,10 +1,11 @@
 'use client';
 
 import { SecuritySprite } from "@/components/ui/admin-ui-sprites";
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
 import { useTheme } from '@/hooks/useTheme';
 import { useLocale } from '@/hooks/useLocale';
+import { useAdminApi } from '@/lib/admin-api-client';
 
 interface IPLocationInfo {
   ip: string;
@@ -17,8 +18,123 @@ interface IPLocationInfo {
   message?: string;
 }
 
-// 全局缓存，组件间共享
+type AdminFetchFn = (path: string, init?: RequestInit) => Promise<Response>;
+
+const MAX_LOCATION_CACHE_SIZE = 500;
+const BATCH_COALESCE_DELAY_MS = 50;
+const MAX_BATCH_IPS_PER_REQUEST = 50;
+
+// 全局 LRU 缓存（上限 500 条），组件间共享
 const globalLocationCache = new Map<string, IPLocationInfo>();
+const inFlightLocationPromises = new Map<string, Promise<IPLocationInfo | null>>();
+
+interface PendingBatchEntry {
+  ip: string;
+  resolve: (value: IPLocationInfo | null) => void;
+}
+
+let pendingBatchEntries: PendingBatchEntry[] = [];
+let pendingBatchTimer: ReturnType<typeof setTimeout> | null = null;
+let latestAdminFetch: AdminFetchFn | null = null;
+
+function getCachedLocation(ip: string): IPLocationInfo | undefined {
+  const existing = globalLocationCache.get(ip);
+  if (!existing) return undefined;
+  // Refresh LRU recency
+  globalLocationCache.delete(ip);
+  globalLocationCache.set(ip, existing);
+  return existing;
+}
+
+function setCachedLocation(ip: string, location: IPLocationInfo): void {
+  if (globalLocationCache.has(ip)) {
+    globalLocationCache.delete(ip);
+  }
+  globalLocationCache.set(ip, location);
+  while (globalLocationCache.size > MAX_LOCATION_CACHE_SIZE) {
+    const oldestKey = globalLocationCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    globalLocationCache.delete(oldestKey);
+  }
+}
+
+async function flushPendingBatch(): Promise<void> {
+  pendingBatchTimer = null;
+  const entries = pendingBatchEntries;
+  pendingBatchEntries = [];
+
+  if (entries.length === 0) return;
+
+  const fetcher: AdminFetchFn = latestAdminFetch ?? ((path, init) => fetch(path, { credentials: 'include', ...init }));
+
+  // Group resolvers by unique IP
+  const resolversByIp = new Map<string, Array<(value: IPLocationInfo | null) => void>>();
+  for (const entry of entries) {
+    const list = resolversByIp.get(entry.ip) ?? [];
+    list.push(entry.resolve);
+    resolversByIp.set(entry.ip, list);
+  }
+
+  const allIps = Array.from(resolversByIp.keys());
+
+  for (let i = 0; i < allIps.length; i += MAX_BATCH_IPS_PER_REQUEST) {
+    const chunk = allIps.slice(i, i + MAX_BATCH_IPS_PER_REQUEST);
+    try {
+      const response = await fetcher(
+        `/api/admin/security/ip-location?ips=${encodeURIComponent(chunk.join(','))}`
+      );
+      if (response.ok) {
+        const data = await response.json();
+        const locationsMap = data?.success ? data?.data?.locations : null;
+        if (locationsMap && typeof locationsMap === 'object') {
+          Object.entries(locationsMap).forEach(([ipKey, loc]) => {
+            if (loc && typeof loc === 'object') {
+              setCachedLocation(ipKey, loc as IPLocationInfo);
+            }
+          });
+        }
+      }
+    } catch (error) {
+      console.error('Failed to fetch batch IP locations:', error);
+    } finally {
+      for (const ip of chunk) {
+        const resolved = getCachedLocation(ip) ?? null;
+        const resolvers = resolversByIp.get(ip) ?? [];
+        inFlightLocationPromises.delete(ip);
+        resolvers.forEach((resolve) => resolve(resolved));
+      }
+    }
+  }
+}
+
+function requestCoalescedIPLocation(
+  ip: string,
+  adminFetch: AdminFetchFn
+): Promise<IPLocationInfo | null> {
+  const cached = getCachedLocation(ip);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+
+  latestAdminFetch = adminFetch;
+
+  const existingInFlight = inFlightLocationPromises.get(ip);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const promise = new Promise<IPLocationInfo | null>((resolve) => {
+    pendingBatchEntries.push({ ip, resolve });
+    if (!pendingBatchTimer) {
+      pendingBatchTimer = setTimeout(() => {
+        void flushPendingBatch();
+      }, BATCH_COALESCE_DELAY_MS);
+    }
+  });
+
+  inFlightLocationPromises.set(ip, promise);
+  return promise;
+}
 
 // 格式化位置显示
 function formatLocation(
@@ -63,7 +179,7 @@ interface IPLocationBadgeProps {
 
 /**
  * IP地域显示徽章组件
- * 用于在IP地址旁边显示地理位置信息
+ * 自动将并发挂载的多个 IP 合并为单次批量查询，并通过 adminFetch 携带认证头和节点路由
  */
 export function IPLocationBadge({ 
   ip, 
@@ -73,51 +189,38 @@ export function IPLocationBadge({
 }: IPLocationBadgeProps) {
   const isLight = useTheme();
   const { t } = useLocale();
+  const { adminFetch } = useAdminApi();
   const [location, setLocation] = useState<IPLocationInfo | null>(() => 
-    globalLocationCache.get(ip) || null
+    getCachedLocation(ip) || null
   );
-  const [loading, setLoading] = useState(!globalLocationCache.has(ip));
-  const fetchedRef = useRef<string | null>(null);
+  const [loading, setLoading] = useState(!getCachedLocation(ip));
 
   useEffect(() => {
-    // 如果已经有缓存，直接使用
-    if (globalLocationCache.has(ip)) {
-      setLocation(globalLocationCache.get(ip)!);
+    const cached = getCachedLocation(ip);
+    if (cached) {
+      setLocation(cached);
       setLoading(false);
       return;
     }
 
-    // 防止对同一个 IP 重复请求
-    if (fetchedRef.current === ip) return;
-    fetchedRef.current = ip;
-
+    let cancelled = false;
     setLoading(true);
 
-    const fetchLocation = async () => {
-      try {
-        const response = await fetch(`/api/admin/security/ip-location?ip=${encodeURIComponent(ip)}`, {
-          credentials: 'include', // 发送认证 cookie
-        });
-        if (response.ok) {
-          const data = await response.json();
-          if (data.success && data.data?.location) {
-            globalLocationCache.set(ip, data.data.location);
-            // 竞态防护：ip 已切换时丢弃过期响应
-            if (fetchedRef.current !== ip) return;
-            setLocation(data.data.location);
-          }
-        }
-      } catch (error) {
-        console.error('Failed to fetch IP location:', error);
-      } finally {
-        if (fetchedRef.current === ip) {
+    requestCoalescedIPLocation(ip, adminFetch)
+      .then((resolved) => {
+        if (cancelled) return;
+        setLocation(resolved);
+      })
+      .finally(() => {
+        if (!cancelled) {
           setLoading(false);
         }
-      }
-    };
+      });
 
-    fetchLocation();
-  }, [ip]);
+    return () => {
+      cancelled = true;
+    };
+  }, [ip, adminFetch]);
 
   if (loading) {
     return (
@@ -222,34 +325,32 @@ interface BatchIPLocationProviderProps {
  * 一次性查询多个IP的地域信息，减少API调用
  */
 export function BatchIPLocationProvider({ ips, children }: BatchIPLocationProviderProps) {
+  const { adminFetch } = useAdminApi();
   const [locations, setLocations] = useState<Map<string, IPLocationInfo>>(new Map());
   const [loading, setLoading] = useState(true);
-  // 使用 ips 的序列化字符串作为 key 来追踪变化
   const prevIpsKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (ips.length === 0) {
       setLocations(new Map());
       setLoading(false);
+      prevIpsKeyRef.current = '';
       return;
     }
 
-    // 生成当前 ips 的唯一 key
-    const ipsKey = ips.slice().sort().join(',');
-    
-    // 如果 ips 没有变化，跳过
+    const uniqueIps = Array.from(new Set(ips));
+    const ipsKey = uniqueIps.slice().sort().join(',');
+
     if (prevIpsKeyRef.current === ipsKey) {
       return;
     }
 
-    // 过滤出未缓存的IP
-    const uncachedIPs = ips.filter(ip => !globalLocationCache.has(ip));
-    
-    // 如果所有IP都已缓存
+    const uncachedIPs = uniqueIps.filter(ip => !getCachedLocation(ip));
+
     if (uncachedIPs.length === 0) {
       const cachedLocations = new Map<string, IPLocationInfo>();
-      ips.forEach(ip => {
-        const cached = globalLocationCache.get(ip);
+      uniqueIps.forEach(ip => {
+        const cached = getCachedLocation(ip);
         if (cached) {
           cachedLocations.set(ip, cached);
         }
@@ -260,46 +361,28 @@ export function BatchIPLocationProvider({ ips, children }: BatchIPLocationProvid
       return;
     }
 
-    // 更新 ref，标记当前 ips 正在处理
     prevIpsKeyRef.current = ipsKey;
     setLoading(true);
+    let cancelled = false;
 
-    const fetchLocations = async () => {
-      try {
-        const response = await fetch(
-          `/api/admin/security/ip-location?ips=${encodeURIComponent(uncachedIPs.join(','))}`,
-          {
-            credentials: 'include', // 发送认证 cookie
-          }
-        );
-        
-        if (response.ok) {
-          const data = await response.json();
-          if (data.success && data.data?.locations) {
-            // 更新全局缓存
-            Object.entries(data.data.locations).forEach(([ip, loc]) => {
-              globalLocationCache.set(ip, loc as IPLocationInfo);
-            });
-          }
-        }
-      } catch (error) {
-        console.error('Failed to fetch batch IP locations:', error);
-      } finally {
-        // 从全局缓存构建当前locations
+    Promise.all(uncachedIPs.map((ip) => requestCoalescedIPLocation(ip, adminFetch)))
+      .finally(() => {
+        if (cancelled) return;
         const newLocations = new Map<string, IPLocationInfo>();
-        ips.forEach(ip => {
-          const cached = globalLocationCache.get(ip);
+        uniqueIps.forEach(ip => {
+          const cached = getCachedLocation(ip);
           if (cached) {
             newLocations.set(ip, cached);
           }
         });
         setLocations(newLocations);
         setLoading(false);
-      }
-    };
+      });
 
-    fetchLocations();
-  }, [ips]);
+    return () => {
+      cancelled = true;
+    };
+  }, [ips, adminFetch]);
 
   return <>{children(locations, loading)}</>;
 }
@@ -310,6 +393,7 @@ export { formatLocation, getCountryFlag };
 // 清除缓存的工具函数（如果需要）
 export function clearLocationCache() {
   globalLocationCache.clear();
+  inFlightLocationPromises.clear();
 }
 
 

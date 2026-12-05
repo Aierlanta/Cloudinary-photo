@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { AlertTriangle, CheckCircle2, CircleX, Info, X } from 'lucide-react'
 import { OrnateIcon } from './ornate-icon'
@@ -17,10 +17,15 @@ export interface ToastProps {
 export function Toast({ id, type, title, message, duration = 5000, onClose }: ToastProps) {
   const [isVisible, setIsVisible] = useState(false)
   const [isLeaving, setIsLeaving] = useState(false)
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const handleClose = useCallback(() => {
     setIsLeaving(true)
-    setTimeout(() => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current)
+    }
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null
       onClose(id)
     }, 300) // 等待退出动画完成
   }, [id, onClose])
@@ -37,6 +42,10 @@ export function Toast({ id, type, title, message, duration = 5000, onClose }: To
     return () => {
       clearTimeout(timer)
       clearTimeout(autoCloseTimer)
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current)
+        closeTimerRef.current = null
+      }
     }
   }, [duration, handleClose])
 

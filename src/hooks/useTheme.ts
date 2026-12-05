@@ -1,46 +1,64 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useSyncExternalStore } from 'react'
 
-/**
- * Hook to get current theme state and listen for changes
- * Returns true if light mode, false if dark mode
- */
-export function useTheme() {
-  const [isLight, setIsLight] = useState(() => {
-    if (typeof window === 'undefined') return true
-    return !document.documentElement.classList.contains('dark')
-  })
+type ThemeListener = () => void
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return
+const listeners = new Set<ThemeListener>()
+let observer: MutationObserver | null = null
+let currentIsLight = true
 
-    // Initial check
-    setIsLight(!document.documentElement.classList.contains('dark'))
+function readIsLight(): boolean {
+  if (typeof document === 'undefined') return true
+  return !document.documentElement.classList.contains('dark')
+}
 
-    // Watch for class changes on documentElement
-    const observer = new MutationObserver(() => {
-      setIsLight(!document.documentElement.classList.contains('dark'))
-    })
+function notifyListeners() {
+  const next = readIsLight()
+  if (next !== currentIsLight) {
+    currentIsLight = next
+    listeners.forEach((listener) => listener())
+  }
+}
 
-    // Observe class changes on documentElement
+function subscribe(listener: ThemeListener): () => void {
+  listeners.add(listener)
+
+  if (typeof window !== 'undefined' && listeners.size === 1) {
+    currentIsLight = readIsLight()
+    observer = new MutationObserver(notifyListeners)
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class'],
     })
+    window.addEventListener('storage', notifyListeners)
+  }
 
-    // Also listen for storage events (in case theme changes in another tab)
-    const handleStorageChange = () => {
-      setIsLight(!document.documentElement.classList.contains('dark'))
+  return () => {
+    listeners.delete(listener)
+    if (typeof window !== 'undefined' && listeners.size === 0) {
+      observer?.disconnect()
+      observer = null
+      window.removeEventListener('storage', notifyListeners)
     }
-    window.addEventListener('storage', handleStorageChange)
+  }
+}
 
-    return () => {
-      observer.disconnect()
-      window.removeEventListener('storage', handleStorageChange)
-    }
-  }, [])
+function getSnapshot(): boolean {
+  currentIsLight = readIsLight()
+  return currentIsLight
+}
 
-  return isLight
+function getServerSnapshot(): boolean {
+  return true
+}
+
+/**
+ * Hook to get current theme state and listen for changes.
+ * Uses a single shared MutationObserver + storage listener via useSyncExternalStore.
+ * Returns true if light mode, false if dark mode.
+ */
+export function useTheme() {
+  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
 }
 

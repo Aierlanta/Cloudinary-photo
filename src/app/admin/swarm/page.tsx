@@ -1,7 +1,7 @@
 "use client";
 
 import { SwarmSprite } from "@/components/ui/admin-ui-sprites";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getNodeDisplayName, useAdminApi } from "@/lib/admin-api-client";
 import { useToast } from "@/hooks/useToast";
 import { ToastContainer } from "@/components/ui/Toast";
@@ -80,6 +80,8 @@ function formatCreditsNumber(value: number): string {
 
 export default function SwarmPage() {
   const { t } = useLocale();
+  const tRef = useRef(t);
+  tRef.current = t;
   const {
     adminFetch,
     fetchAllNodes,
@@ -89,22 +91,27 @@ export default function SwarmPage() {
   } = useAdminApi();
   const { toasts, success, error: showError, removeToast } = useToast();
   const [swarmConfig, setSwarmConfig] = useState<SwarmConfig | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [cloudinaryUsageByNode, setCloudinaryUsageByNode] = useState<Record<string, NodeCloudinaryUsage>>({});
 
   const loadSwarmConfig = useCallback(async () => {
+    setLoadError(null);
     try {
       const response = await adminFetch("/api/admin/swarm/config");
       if (response.ok) {
         const data = await response.json();
         setSwarmConfig(data.data?.config || getDefaultSwarmConfig());
       } else {
-        setSwarmConfig(getDefaultSwarmConfig());
+        const errorData = await response.json().catch(() => null);
+        setSwarmConfig(null);
+        setLoadError(errorData?.error?.message || `${tRef.current.adminConfig.loadFailed} (HTTP ${response.status})`);
       }
     } catch (error) {
       console.error("加载蜂群配置失败:", error);
-      setSwarmConfig(getDefaultSwarmConfig());
+      setSwarmConfig(null);
+      setLoadError(error instanceof Error ? error.message : tRef.current.adminConfig.loadFailed);
     } finally {
       setLoading(false);
     }
@@ -133,7 +140,7 @@ export default function SwarmPage() {
       if (!result.ok || !result.data?.success || !result.data.data?.cloudinary) {
         nextUsage[result.node.id] = {
           status: "error",
-          error: result.error || t.adminUi.cloudinaryUsageFailed,
+          error: result.error || tRef.current.adminUi.cloudinaryUsageFailed,
         };
         continue;
       }
@@ -150,7 +157,7 @@ export default function SwarmPage() {
     }
 
     setCloudinaryUsageByNode(nextUsage);
-  }, [fetchAllNodes, nodes, t.adminUi.cloudinaryUsageFailed]);
+  }, [fetchAllNodes, nodes]);
 
   const refreshSwarmNodeViews = useCallback(async () => {
     await Promise.all([
@@ -220,11 +227,33 @@ export default function SwarmPage() {
     return counts;
   }, [nodes, nodeStatuses]);
 
-  if (loading || !swarmConfig) {
+  if (loading) {
     return (
       <div className={`${styles.page} admin-swarm-page`}>
         <div className={styles.panel}>
           <div className={styles.empty}>{t.adminUi.swarmConfigLoading}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (loadError || !swarmConfig) {
+    return (
+      <div className={`${styles.page} admin-swarm-page`}>
+        <div className={cn(styles.panel, "space-y-4")}>
+          <p className="text-rose-600 dark:text-rose-400 font-medium">
+            {loadError || t.adminConfig.loadFailed}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadSwarmConfig();
+            }}
+            className={cn(styles.btn, styles.btnPink)}
+          >
+            {t.adminStatus.retry}
+          </button>
         </div>
       </div>
     );

@@ -91,6 +91,7 @@ export default function SecurityManagement() {
   const [loading, setLoading] = useState(true);
   const statsRef = useRef<AccessStats | null>(null);
   const topIPRangeRef = useRef<TopIPRange>("default");
+  const topIPAbortRef = useRef<AbortController | null>(null);
 
   const [stats, setStats] = useState<AccessStats | null>(null);
   const [realtimeStats, setRealtimeStats] = useState<RealtimeStats | null>(null);
@@ -104,26 +105,36 @@ export default function SecurityManagement() {
   const [whitelist, setWhitelist] = useState<IPWhitelistEntry[]>([]);
 
   const refreshTopIPs = useCallback(async (range: TopIPRange, latestStats?: AccessStats | null) => {
+    topIPAbortRef.current?.abort();
     const hours = TOP_IP_RANGE_TO_HOURS[range];
     const fallbackStats = latestStats ?? statsRef.current;
     if (!hours) {
       setTopIPs(fallbackStats?.topIPs ?? []);
+      setTopIPLoading(false);
       return;
     }
 
+    const controller = new AbortController();
+    topIPAbortRef.current = controller;
     setTopIPLoading(true);
     try {
       const params = new URLSearchParams();
       params.set("hours", hours.toString());
-      const response = await adminFetch(`/api/admin/security/stats?${params.toString()}`);
+      const response = await adminFetch(`/api/admin/security/stats?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       if (response.ok) {
         const data = await response.json();
         setTopIPs(data.data.stats.topIPs ?? []);
       }
     } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") return;
       console.error("加载Top IP列表失败:", error);
     } finally {
-      setTopIPLoading(false);
+      if (!controller.signal.aborted) {
+        setTopIPLoading(false);
+      }
     }
   }, [adminFetch]);
 
@@ -159,6 +170,9 @@ export default function SecurityManagement() {
       }
     };
     loadData();
+    return () => {
+      topIPAbortRef.current?.abort();
+    };
   }, [loadOverview]);
 
   const handleRefresh = () => {
@@ -239,10 +253,18 @@ export default function SecurityManagement() {
       <section className="admin-security-overview" aria-label={t.adminUi.securityOverview}>
         <h2>{t.adminUi.securityOverview}</h2>
         <div>
-          <article className="is-safe"><SecuritySprite kind="icon-shield" className="admin-security-artwork" /><span>{t.adminUi.riskLevel}</span><strong>{t.adminUi.low}</strong></article>
+          <article className={riskConfig?.guardEnabled || riskConfig?.whitelistOnlyEnabled ? "is-amber" : "is-safe"}>
+            <SecuritySprite kind="icon-shield" className="admin-security-artwork" />
+            <span>{t.adminSecurity.riskControl}</span>
+            <strong>
+              {riskConfig?.guardEnabled || riskConfig?.whitelistOnlyEnabled
+                ? t.adminSecurity.enabled
+                : t.adminUi.low}
+            </strong>
+          </article>
           <article className="is-pink"><SecuritySprite kind="icon-ban" className="admin-security-artwork" /><span>{t.adminSecurity.bannedIPs}</span><strong>{bannedIPs.length}</strong></article>
-          <article className="is-amber"><SecuritySprite kind="action-key" className="admin-security-action-artwork" /><span>{t.adminUi.failedAuthsToday}</span><strong>{rateLimits.length}</strong></article>
-          <article className="is-lavender"><SecuritySprite kind="action-location" className="admin-security-action-artwork" /><span>{t.adminUi.suspicious24h}</span><strong>{stats?.uniqueIPCount || 0}</strong></article>
+          <article className="is-amber"><SecuritySprite kind="action-key" className="admin-security-action-artwork" /><span>{t.adminUi.rateLimit}</span><strong>{rateLimits.length}</strong></article>
+          <article className="is-lavender"><SecuritySprite kind="action-location" className="admin-security-action-artwork" /><span>{t.adminSecurity.last24Hours}</span><strong>{realtimeStats?.last24Hours || 0}</strong></article>
         </div>
       </section>
 
@@ -423,10 +445,10 @@ export default function SecurityManagement() {
                     <thead><tr><th>{t.adminUi.rule}</th><th>{t.adminUi.limit}</th><th>{t.adminStatus.status}</th><th>{t.adminConfig.actions}</th></tr></thead>
                     <tbody>
                       {[
-                        [t.adminUi.apiRequests, '/api/random', '60 / min'],
-                        [t.adminUi.uploadImages, '/api/upload', '30 / min'],
-                        [t.adminUi.authAttempts, '/api/auth/login', '10 / min'],
-                        [t.adminUi.groupOperations, '/api/groups/*', '20 / min'],
+                        [t.adminUi.apiRequests, '/api/random', '100 / min'],
+                        [t.adminUi.uploadImages, '/api/admin/images', 'Upload tier'],
+                        [t.adminUi.authAttempts, '/api/admin/auth/login', 'Admin tier'],
+                        [t.adminUi.groupOperations, '/api/admin/groups', '100 / min'],
                       ].map(([name, path, limit]) => (
                         <tr key={path}>
                           <td><strong>{name}</strong><small>{path}</small></td>
@@ -442,6 +464,9 @@ export default function SecurityManagement() {
                   </table>
                 </div>
                 <p><SecuritySprite kind="action-alert" className="admin-security-action-artwork" /> {t.adminUi.rateLimitHint}</p>
+                <div className="mt-4">
+                  <RateLimitManagement rateLimits={rateLimits} onRefresh={handleRefresh} />
+                </div>
               </section>
             )}
 

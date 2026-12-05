@@ -1,7 +1,7 @@
 "use client";
 
 import { UploadSprite } from "@/components/ui/admin-ui-sprites";
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { useToast } from "@/hooks/useToast";
 import { ToastContainer } from "@/components/ui/Toast";
 import { useLocale } from "@/hooks/useLocale";
@@ -46,6 +46,7 @@ interface Image {
 type FileStatus = "pending" | "uploading" | "success" | "failed";
 
 interface FileUploadState {
+  id: string;
   file: File;
   status: FileStatus;
   progress?: number;
@@ -63,6 +64,7 @@ interface UploadQueueItem {
 interface ImageUploadProps {
   groups: Group[];
   onUploadSuccess?: (image?: Image) => void;
+  requestTimeoutMs?: number;
 }
 
 interface StorageProvider {
@@ -75,32 +77,116 @@ interface StorageProvider {
 
 type UploadStrategy = "manual" | "round-robin" | "random" | "available-first";
 const UPLOAD_CONCURRENCY_LIMIT = 3;
+const DEFAULT_UPLOAD_REQUEST_TIMEOUT_MS = 60_000;
+const QUEUE_PAGE_SIZE = 50;
+
+const RETRY_CONFIG = {
+  maxRetries: 3,
+  maxRateLimitRetries: 6,
+  baseDelay: 1000, // 1秒
+  maxDelay: 10000, // 10秒
+  rateLimitFallbackBaseDelay: 3000,
+  rateLimitMaxDelay: 120_000,
+  retryableStatusCodes: [429, 500, 502, 503, 504],
+};
+
+class UploadCancelledError extends Error {
+  constructor() {
+    super("Upload cancelled");
+    this.name = "UploadCancelledError";
+  }
+}
+
+class UploadHttpError extends Error {
+  readonly status: number;
+  readonly retryable: boolean;
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, status: number, retryable: boolean, retryAfterMs?: number) {
+    super(message);
+    this.name = "UploadHttpError";
+    this.status = status;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+let fallbackFileIdCounter = 0;
+function createFileStateId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  fallbackFileIdCounter += 1;
+  return `upload-${Date.now()}-${fallbackFileIdCounter}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function parseRetryAfterMs(headerValue: string | null | undefined): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.max(Math.round(seconds * 1000), 1000), RETRY_CONFIG.rateLimitMaxDelay);
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    const diff = parsedDate - Date.now();
+    return Math.min(Math.max(diff, 1000), RETRY_CONFIG.rateLimitMaxDelay);
+  }
+
+  return null;
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    return signal?.aborted ? Promise.reject(new UploadCancelledError()) : Promise.resolve();
+  }
+  if (signal?.aborted) {
+    return Promise.reject(new UploadCancelledError());
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new UploadCancelledError());
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export default function ImageUpload({
   groups = [],
   onUploadSuccess,
+  requestTimeoutMs = DEFAULT_UPLOAD_REQUEST_TIMEOUT_MS,
 }: ImageUploadProps) {
   const { t } = useLocale();
-  const {
-    getProvidersFailed,
-    getProvidersFailedMessage,
-  } = t.adminImages;
+  const tRef = useRef(t);
+  tRef.current = t;
   const isLight = useTheme();
   const { adminFetch, selectedNodeId, fetchNode, nodes, nodeStatuses } = useAdminApi();
 
-  // 确保 groups 是数�?
+  // 确保 groups 是数组
   const safeGroups = Array.isArray(groups) ? groups : [];
   const [uploading, setUploading] = useState(false);
   const [currentBatchTotal, setCurrentBatchTotal] = useState(0);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [fileStates, setFileStates] = useState<FileUploadState[]>([]);
+  const [queuePage, setQueuePage] = useState(1);
   const [groupId, setGroupId] = useState("");
   const [tags, setTags] = useState("");
   const [convertFormat, setConvertFormat] = useState<UploadConvertFormat>("original");
   const [dragActive, setDragActive] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState("cloudinary"); // 新增：图床选择
   const [providers, setProviders] = useState<StorageProvider[]>([]); // 新增：图床提供商列表
-  const [loadingProviders, setLoadingProviders] = useState(true); // 新增：加载状�?
+  const [loadingProviders, setLoadingProviders] = useState(true); // 新增：加载状态
   const [uploadStrategy, setUploadStrategy] = useState<UploadStrategy>("manual");
   const [manualTargetNodeId, setManualTargetNodeId] = useState(selectedNodeId);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -111,8 +197,44 @@ export default function ImageUpload({
     useState<ImageUrlImportResponse | null>(null);
   const customFileInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
-  const pendingFilesCount = fileStates.filter((fs) => fs.status === "pending").length;
-  const failedFilesCount = fileStates.filter((fs) => fs.status === "failed").length;
+  const fileStatesRef = useRef<FileUploadState[]>(fileStates);
+  fileStatesRef.current = fileStates;
+  const batchAbortControllerRef = useRef<AbortController | null>(null);
+  const rateLimitResumeAtRef = useRef<number>(0);
+
+  const { pendingFilesCount, failedFilesCount, hasSuccessFiles, hasUploadingFile } = useMemo(() => {
+    let pending = 0;
+    let failed = 0;
+    let successCount = 0;
+    let uploadingCount = 0;
+    for (const fs of fileStates) {
+      if (fs.status === "pending") pending += 1;
+      else if (fs.status === "failed") failed += 1;
+      else if (fs.status === "success") successCount += 1;
+      else if (fs.status === "uploading") uploadingCount += 1;
+    }
+    return {
+      pendingFilesCount: pending,
+      failedFilesCount: failed,
+      hasSuccessFiles: successCount > 0,
+      hasUploadingFile: uploadingCount > 0,
+    };
+  }, [fileStates]);
+
+  const isUploading = uploading || hasUploadingFile;
+  const totalQueuePages = Math.max(1, Math.ceil(fileStates.length / QUEUE_PAGE_SIZE));
+  const safeQueuePage = Math.min(queuePage, totalQueuePages);
+  const visibleFileStates = useMemo(() => {
+    if (fileStates.length <= QUEUE_PAGE_SIZE) return fileStates;
+    const start = (safeQueuePage - 1) * QUEUE_PAGE_SIZE;
+    return fileStates.slice(start, start + QUEUE_PAGE_SIZE);
+  }, [fileStates, safeQueuePage]);
+
+  useEffect(() => {
+    if (queuePage > totalQueuePages) {
+      setQueuePage(totalQueuePages);
+    }
+  }, [queuePage, totalQueuePages]);
 
   const createFileState = (file: File): FileUploadState => {
     const previewUrl = typeof URL.createObjectURL === "function"
@@ -124,6 +246,7 @@ export default function ImageUpload({
     }
 
     return {
+      id: createFileStateId(),
       file,
       status: "pending",
       retryCount: 0,
@@ -155,6 +278,7 @@ export default function ImageUpload({
   };
 
   useEffect(() => () => {
+    batchAbortControllerRef.current?.abort();
     previewUrlsRef.current.forEach((previewUrl) => URL.revokeObjectURL(previewUrl));
     previewUrlsRef.current.clear();
   }, []);
@@ -186,7 +310,7 @@ export default function ImageUpload({
     loadSwarmConfig();
   }, [adminFetch]);
 
-  // 获取图床提供商列�?
+  // 获取图床提供商列表
   useEffect(() => {
     const fetchProviders = async () => {
       try {
@@ -194,7 +318,7 @@ export default function ImageUpload({
         if (response.ok) {
           const data = await response.json();
           setProviders(data.data.providers);
-          // 设置默认选择第一个可用的提供�?
+          // 设置默认选择第一个可用的提供商
           const availableProvider = data.data.providers.find(
             (p: StorageProvider) => p.isAvailable
           );
@@ -204,14 +328,17 @@ export default function ImageUpload({
         }
       } catch (error) {
         console.error("获取图床提供商列表失败", error);
-        showError(getProvidersFailed, getProvidersFailedMessage);
+        showError(
+          tRef.current.adminImages.getProvidersFailed,
+          tRef.current.adminImages.getProvidersFailedMessage
+        );
       } finally {
         setLoadingProviders(false);
       }
     };
 
     fetchProviders();
-  }, [adminFetch, selectedNodeId, showError, getProvidersFailed, getProvidersFailedMessage]);
+  }, [adminFetch, selectedNodeId, showError]);
 
   // 确保选中的图床服务是可用的
   useEffect(() => {
@@ -231,109 +358,58 @@ export default function ImageUpload({
     }
   }, [providers, selectedProvider]);
 
-  // 防止上传过程中意外离开页面（刷新、关闭、后退等）
+  // 防止上传过程中意外离开页面（刷新、关闭、后退、站内链接、鼠标侧键）
+  // 仅在 isUploading 布尔边沿绑定/解绑，避免每次进度更新反复拆装全局监听器
   useEffect(() => {
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      // 检查是否有正在上传的文�?
-      const isUploading =
-        uploading || fileStates.some((fs) => fs.status === "uploading");
-
-      if (isUploading) {
-        // 标准的方�?
-        e.preventDefault();
-        // Chrome 需�?returnValue
-        e.returnValue = t.adminUi.uploadInProgressLeaveWarning;
-        return e.returnValue;
-      }
-    };
-
-    // 添加事件监听�?
-    window.addEventListener("beforeunload", handleBeforeUnload);
-
-    // 清理函数
-    return () => {
-      window.removeEventListener("beforeunload", handleBeforeUnload);
-    };
-  }, [uploading, fileStates, t.adminUi.uploadInProgressLeaveWarning]);
-
-  // 拦截浏览器后退/前进按钮（popstate 事件�?
-  useEffect(() => {
-    const handlePopState = (e: PopStateEvent) => {
-      const isUploading =
-        uploading || fileStates.some((fs) => fs.status === "uploading");
-
-      if (isUploading) {
-        // 弹出确认对话�?
-        const confirmLeave = window.confirm(
-          t.adminUi.uploadInProgressLeaveWarning
-        );
-
-        if (!confirmLeave) {
-          // 用户选择取消，阻止导航
-          // 将历史记录推回到当前页面
-          window.history.pushState(null, "", window.location.pathname);
-        }
-        // 如果用户选择确定，什么都不做，让导航继续
-      }
-    };
-
-    // 监听浏览器后退/前进
-    window.addEventListener("popstate", handlePopState);
-
-    // 仅在上传“开始”的边沿向历史记录添加一个状态，
-    // 否则每次进度更新都会 pushState，污染浏览历史
-    const isUploadingNow =
-      uploading || fileStates.some((fs) => fs.status === "uploading");
-    if (isUploadingNow && !wasUploadingRef.current) {
-      window.history.pushState(null, "", window.location.pathname);
+    if (!isUploading) {
+      wasUploadingRef.current = false;
+      return;
     }
-    wasUploadingRef.current = isUploadingNow;
 
-    return () => {
-      window.removeEventListener("popstate", handlePopState);
+    if (!wasUploadingRef.current) {
+      window.history.pushState(null, "", window.location.pathname);
+      wasUploadingRef.current = true;
+    }
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const warning = tRef.current.adminUi.uploadInProgressLeaveWarning;
+      e.preventDefault();
+      e.returnValue = warning;
+      return warning;
     };
-  }, [uploading, fileStates, t.adminUi.uploadInProgressLeaveWarning]);
 
-  // 拦截页面内的所有链接点击和鼠标侧键
-  useEffect(() => {
-    const handleMouseClick = (e: MouseEvent) => {
-      const isUploading =
-        uploading || fileStates.some((fs) => fs.status === "uploading");
+    const handlePopState = () => {
+      const confirmLeave = window.confirm(
+        tRef.current.adminUi.uploadInProgressLeaveWarning
+      );
+      if (!confirmLeave) {
+        window.history.pushState(null, "", window.location.pathname);
+      }
+    };
 
-      if (!isUploading) return;
-
-      // 检查是否是鼠标侧键（后退/前进按钮）
-      // button 3 = 后退, button 4 = 前进
+    const handleSideButtonMouseDown = (e: MouseEvent) => {
       if (e.button === 3 || e.button === 4) {
         const confirmLeave = window.confirm(
-          t.adminUi.uploadInProgressLeaveWarning
+          tRef.current.adminUi.uploadInProgressLeaveWarning
         );
-
         if (!confirmLeave) {
           e.preventDefault();
           e.stopPropagation();
-          // 阻止浏览器执行后退/前进操作
           window.history.pushState(null, "", window.location.pathname);
-          return;
         }
       }
+    };
 
-      // 检查是否点击了链接或包含链接的元素
-      const target = e.target as HTMLElement;
-      const link = target.closest("a");
-
+    const handleLinkClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const link = target?.closest?.("a");
       if (link && link.href) {
-        // 如果是外部链接，beforeunload 会处�?
-        // 如果是内部链接，我们需要手动确�?
         const currentOrigin = window.location.origin;
         const linkUrl = new URL(link.href, currentOrigin);
-
-        // 检查是否是跳转到其他页面（不是当前页面的锚点）
         if (linkUrl.pathname !== window.location.pathname) {
           const confirmLeave = window.confirm(
-            t.adminUi.uploadInProgressLeaveWarning
+            tRef.current.adminUi.uploadInProgressLeaveWarning
           );
-
           if (!confirmLeave) {
             e.preventDefault();
             e.stopPropagation();
@@ -342,16 +418,18 @@ export default function ImageUpload({
       }
     };
 
-    // 监听所有鼠标按下事件（包括侧键）
-    document.addEventListener("mousedown", handleMouseClick, true);
-    // 也监听点击事件作为备份
-    document.addEventListener("click", handleMouseClick, true);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("popstate", handlePopState);
+    document.addEventListener("mousedown", handleSideButtonMouseDown, true);
+    document.addEventListener("click", handleLinkClick, true);
 
     return () => {
-      document.removeEventListener("mousedown", handleMouseClick, true);
-      document.removeEventListener("click", handleMouseClick, true);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("popstate", handlePopState);
+      document.removeEventListener("mousedown", handleSideButtonMouseDown, true);
+      document.removeEventListener("click", handleLinkClick, true);
     };
-  }, [uploading, fileStates, t.adminUi.uploadInProgressLeaveWarning]);
+  }, [isUploading]);
 
   // 在页面显示上传状态提示
   useEffect(() => {
@@ -421,13 +499,13 @@ export default function ImageUpload({
   // 记录上一轮是否处于上传中，用于上传开始的边沿检测（避免重复 pushState）
   const wasUploadingRef = useRef(false);
 
-  const removeFile = (index: number) => {
-    // 上传批次进行中禁止移除：并发 worker 按批次开始时捕获的下标更新状态，
-    // 此时移除任意一行都会让后续进度/结果贴到错误的文件上
-    if (fileStates.some((fs) => fs.status === "uploading")) return;
+  const removeFile = (fileId: string) => {
+    // 上传批次进行中禁止移除
+    if (isUploading) return;
 
-    releasePreview(fileStates[index]?.previewUrl);
-    setFileStates((prev) => prev.filter((_, i) => i !== index));
+    const target = fileStatesRef.current.find((fs) => fs.id === fileId);
+    releasePreview(target?.previewUrl);
+    setFileStates((prev) => prev.filter((fs) => fs.id !== fileId));
   };
 
   const formatFileSize = (bytes: number) => {
@@ -438,33 +516,27 @@ export default function ImageUpload({
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
   };
 
-  // 重试配置
-  const RETRY_CONFIG = {
-    maxRetries: 3,
-    baseDelay: 1000, // 1秒
-    maxDelay: 10000, // 10秒
-    retryableStatusCodes: [429, 500, 502, 503, 504], // 可重试的状态码
-  };
-
-  // 带重试的延迟函数
-  const delay = (ms: number) =>
-    new Promise((resolve) => setTimeout(resolve, ms));
-
   // 计算重试延迟（指数退避）
-  const calculateRetryDelay = (attempt: number) => {
-    const exponentialDelay = RETRY_CONFIG.baseDelay * Math.pow(2, attempt);
-    const jitter = Math.random() * 1000; // 添加随机抖动避免雷群效应
-    return Math.min(exponentialDelay + jitter, RETRY_CONFIG.maxDelay);
+  const calculateRetryDelay = (attempt: number, isRateLimit = false) => {
+    const base = isRateLimit ? RETRY_CONFIG.rateLimitFallbackBaseDelay : RETRY_CONFIG.baseDelay;
+    const cap = isRateLimit ? 30_000 : RETRY_CONFIG.maxDelay;
+    const exponentialDelay = base * Math.pow(2, attempt);
+    const jitter = Math.random() * 1000;
+    return Math.min(exponentialDelay + jitter, cap);
   };
 
-  // 更新文件状态
+  // 按稳定 id 更新文件状态
   const updateFileState = (
-    index: number,
+    fileId: string,
     updates: Partial<FileUploadState>
   ) => {
     setFileStates((prev) =>
-      prev.map((fs, i) => (i === index ? { ...fs, ...updates } : fs))
+      prev.map((fs) => (fs.id === fileId ? { ...fs, ...updates } : fs))
     );
+  };
+
+  const cancelUpload = () => {
+    batchAbortControllerRef.current?.abort();
   };
 
   const getUploadCandidateNodes = () => {
@@ -495,167 +567,239 @@ export default function ImageUpload({
   // 限制并发上传的函数
   const uploadWithConcurrencyLimit = async (
     uploadItems: UploadQueueItem[],
-    maxConcurrency: number = UPLOAD_CONCURRENCY_LIMIT
-  ): Promise<Image[]> => {
-    if (uploadItems.length === 0) return [];
+    maxConcurrency: number = UPLOAD_CONCURRENCY_LIMIT,
+    batchSignal?: AbortSignal
+  ): Promise<{ uploaded: Image[]; cancelled: boolean }> => {
+    if (uploadItems.length === 0) return { uploaded: [], cancelled: false };
 
     const successfulResults: Image[] = [];
     const errors: string[] = [];
     let completedCount = 0;
 
-    // 上传单个文件的函数（带重试机制）
     const getConvertErrorMessage = (error: unknown) => {
       if (error instanceof UploadConvertError) {
-        if (error.code === "decode") return t.adminUi.convertFormatDecodeFailed;
-        if (error.code === "canvas") return t.adminUi.convertFormatCanvasFailed;
+        if (error.code === "decode") return tRef.current.adminUi.convertFormatDecodeFailed;
+        if (error.code === "canvas") return tRef.current.adminUi.convertFormatCanvasFailed;
         if (error.code === "export") {
-          return t.adminUi.convertFormatExportFailed.replace(
+          return tRef.current.adminUi.convertFormatExportFailed.replace(
             "{format}",
             error.format === "jpeg" ? "JPEG" : (error.format ?? "").toUpperCase()
           );
         }
       }
-      return error instanceof Error ? error.message : t.adminUi.convertFormatFailed;
+      return error instanceof Error ? error.message : tRef.current.adminUi.convertFormatFailed;
+    };
+
+    const waitForSharedCooldown = async () => {
+      while (true) {
+        if (batchSignal?.aborted) {
+          throw new UploadCancelledError();
+        }
+        const remaining = rateLimitResumeAtRef.current - Date.now();
+        if (remaining <= 0) return;
+        await waitWithSignal(remaining, batchSignal);
+      }
+    };
+
+    const fetchWithRequestTimeout = async (
+      targetNodeId: string,
+      formData: FormData
+    ): Promise<Response> => {
+      if (batchSignal?.aborted) {
+        throw new UploadCancelledError();
+      }
+
+      const requestController = new AbortController();
+      let timedOut = false;
+
+      const onBatchAbort = () => {
+        requestController.abort();
+      };
+      batchSignal?.addEventListener("abort", onBatchAbort, { once: true });
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        requestController.abort();
+      }, requestTimeoutMs);
+
+      try {
+        return await fetchNode(targetNodeId, "/api/admin/images", {
+          method: "POST",
+          body: formData,
+          signal: requestController.signal,
+        });
+      } catch (error) {
+        if (batchSignal?.aborted) {
+          throw new UploadCancelledError();
+        }
+        if (timedOut) {
+          throw new Error(`Request timeout (${Math.round(requestTimeoutMs / 1000)}s)`);
+        }
+        throw error;
+      } finally {
+        clearTimeout(timeoutTimer);
+        batchSignal?.removeEventListener("abort", onBatchAbort);
+      }
     };
 
     const uploadSingleFile = async (
       fileState: FileUploadState,
-      fileIndex: number,
-      retryCount = 0
-    ): Promise<any> => {
-      let currentState = fileState;
-      let file = currentState.file;
+      fileIndex: number
+    ): Promise<Image> => {
+      let currentFile = fileState.file;
+      const fileId = fileState.id;
 
-      if (retryCount === 0) {
+      try {
+        currentFile = await convertUploadImage(currentFile, convertFormat, batchSignal);
+        if (currentFile !== fileState.file) {
+          updateFileState(fileId, { file: currentFile });
+        }
+      } catch (error) {
+        if (batchSignal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+          throw new UploadCancelledError();
+        }
+        const errorMessage = tRef.current.adminImages.uploadFileFailed
+          .replace("{name}", fileState.file.name)
+          .replace("{message}", getConvertErrorMessage(error));
+        updateFileState(fileId, {
+          status: "failed",
+          error: errorMessage,
+        });
+        throw new Error(errorMessage);
+      }
+
+      let attempt = 0;
+      let rateLimitRetries = 0;
+
+      while (true) {
+        await waitForSharedCooldown();
+
+        const formData = new FormData();
+        formData.append("file", currentFile);
+        formData.append("provider", selectedProvider);
+        if (groupId) formData.append("groupId", groupId);
+        if (tags) formData.append("tags", tags);
+        const targetNodeId = resolveTargetNodeId(fileIndex);
+
+        let response: Response;
         try {
-          file = await convertUploadImage(file, convertFormat);
-          if (file !== currentState.file) {
-            currentState = { ...currentState, file };
-            updateFileState(fileIndex, { file });
-          }
+          response = await fetchWithRequestTimeout(targetNodeId, formData);
         } catch (error) {
-          const errorMessage = t.adminImages.uploadFileFailed
-            .replace("{name}", fileState.file.name)
-            .replace("{message}", getConvertErrorMessage(error));
-          updateFileState(fileIndex, {
+          if (error instanceof UploadCancelledError || batchSignal?.aborted) {
+            throw new UploadCancelledError();
+          }
+          if (attempt < RETRY_CONFIG.maxRetries) {
+            const retryDelay = calculateRetryDelay(attempt, false);
+            console.warn(
+              `上传 ${currentFile.name} 网络/超时错误，${retryDelay}ms后重试（第${attempt + 1}次重试）：`,
+              error
+            );
+            attempt += 1;
+            await waitWithSignal(retryDelay, batchSignal);
+            continue;
+          }
+
+          const errorMessage = tRef.current.adminImages.uploadFileFailed
+            .replace("{name}", currentFile.name)
+            .replace(
+              "{message}",
+              error instanceof Error ? error.message : tRef.current.adminLogin.networkError
+            );
+          updateFileState(fileId, {
             status: "failed",
             error: errorMessage,
           });
           throw new Error(errorMessage);
         }
-      }
-
-      const formData = new FormData();
-      formData.append("file", file);
-      formData.append("provider", selectedProvider); // 新增：图床选择
-      if (groupId) formData.append("groupId", groupId);
-      if (tags) formData.append("tags", tags);
-      const targetNodeId = resolveTargetNodeId(fileIndex);
-
-      try {
-        const response = await fetchNode(targetNodeId, "/api/admin/images", {
-          method: "POST",
-          body: formData,
-        });
 
         if (response.ok) {
           const data = await response.json();
-
-          // 更新文件状态为成功
-          updateFileState(fileIndex, {
+          updateFileState(fileId, {
             status: "success",
+            error: undefined,
             uploadedImage: data.data.image,
           });
-
-          return data.data.image;
-        } else {
-          // 检查是否是可重试的错误
-          if (
-            RETRY_CONFIG.retryableStatusCodes.includes(response.status) &&
-            retryCount < RETRY_CONFIG.maxRetries
-          ) {
-            const retryDelay = calculateRetryDelay(retryCount);
-            console.warn(
-              `上传 ${file.name} 失败 (状态码: ${
-                response.status
-              })，${retryDelay}ms后重试（第${retryCount + 1}次重试）`
-            );
-
-            await delay(retryDelay);
-            return uploadSingleFile(currentState, fileIndex, retryCount + 1);
-          } else {
-            // 获取错误详情
-            let errorMessage = t.adminImages.uploadFileFailedWithStatus
-              .replace('{name}', file.name)
-              .replace('{status}', String(response.status));
-            try {
-              const errorData = await response.json();
-              if (errorData.error?.message) {
-                errorMessage = t.adminImages.uploadFileFailed
-                  .replace('{name}', file.name)
-                  .replace('{message}', errorData.error.message);
-              }
-            } catch {
-              // 忽略解析错误响应的错误
-            }
-
-            // 更新文件状态为失败
-            updateFileState(fileIndex, {
-              status: "failed",
-              error: errorMessage,
-            });
-
-            throw new Error(errorMessage);
-          }
+          return data.data.image as Image;
         }
-      } catch (error) {
-        // 网络错误等非HTTP错误
-        if (retryCount < RETRY_CONFIG.maxRetries) {
-          const retryDelay = calculateRetryDelay(retryCount);
-          console.warn(
-            `上传 ${file.name} 网络错误，${retryDelay}ms后重试（第${
-              retryCount + 1
-            }次重试）：`,
-            error
+
+        // HTTP 错误与网络错误完全分离：非可重试 4xx 绝不误走网络重试或二次包装
+        const status = response.status;
+        const isRateLimit = status === 429;
+        const isRetryableHttp = RETRY_CONFIG.retryableStatusCodes.includes(status);
+
+        if (isRateLimit && rateLimitRetries < RETRY_CONFIG.maxRateLimitRetries) {
+          const retryAfterMs =
+            parseRetryAfterMs(response.headers?.get?.("Retry-After")) ??
+            calculateRetryDelay(rateLimitRetries, true);
+          rateLimitResumeAtRef.current = Math.max(
+            rateLimitResumeAtRef.current,
+            Date.now() + retryAfterMs
           );
-
-          await delay(retryDelay);
-          return uploadSingleFile(currentState, fileIndex, retryCount + 1);
-        } else {
-          const errorMessage = t.adminImages.uploadFileFailed
-            .replace('{name}', file.name)
-            .replace('{message}', error instanceof Error ? error.message : t.adminLogin.networkError);
-
-          // 更新文件状态为失败
-          updateFileState(fileIndex, {
-            status: "failed",
-            error: errorMessage,
-          });
-
-          throw new Error(errorMessage);
+          console.warn(
+            `上传 ${currentFile.name} 触发限流 (429)，所有并发任务暂停 ${retryAfterMs}ms 后重试（第${rateLimitRetries + 1}次）`
+          );
+          rateLimitRetries += 1;
+          await waitForSharedCooldown();
+          continue;
         }
+
+        if (!isRateLimit && isRetryableHttp && attempt < RETRY_CONFIG.maxRetries) {
+          const retryDelay = calculateRetryDelay(attempt, false);
+          console.warn(
+            `上传 ${currentFile.name} 失败 (状态码: ${status})，${retryDelay}ms后重试（第${attempt + 1}次重试）`
+          );
+          attempt += 1;
+          await waitWithSignal(retryDelay, batchSignal);
+          continue;
+        }
+
+        let errorMessage = tRef.current.adminImages.uploadFileFailedWithStatus
+          .replace("{name}", currentFile.name)
+          .replace("{status}", String(status));
+        try {
+          const errorData = await response.json();
+          if (errorData?.error?.message) {
+            errorMessage = tRef.current.adminImages.uploadFileFailed
+              .replace("{name}", currentFile.name)
+              .replace("{message}", errorData.error.message);
+          }
+        } catch {
+          // 忽略非 JSON 错误响应
+        }
+
+        updateFileState(fileId, {
+          status: "failed",
+          error: errorMessage,
+        });
+
+        throw new UploadHttpError(errorMessage, status, false);
       }
     };
 
-    // 使用更保守的并发控制，避免触发限流
     const workerCount = Math.min(maxConcurrency, uploadItems.length);
     let currentIndex = 0;
 
     const processFile = async (): Promise<void> => {
       while (currentIndex < uploadItems.length) {
+        if (batchSignal?.aborted) {
+          return;
+        }
         const uploadItem = uploadItems[currentIndex++];
         const { fileState, index: realIndex } = uploadItem;
 
-        // 更新为上传中状态
-        updateFileState(realIndex, { status: "uploading" });
+        updateFileState(fileState.id, { status: "uploading", error: undefined });
 
         try {
           const result = await uploadSingleFile(fileState, realIndex);
           successfulResults.push(result);
         } catch (error) {
-          // 即使单个文件失败，也继续处理其他文件
+          if (error instanceof UploadCancelledError || batchSignal?.aborted) {
+            // 被用户取消：恢复为 pending，保留队列方便后续继续上传
+            updateFileState(fileState.id, { status: "pending" });
+            return;
+          }
           console.error(`文件 ${fileState.file.name} 上传失败:`, error);
-          errors.push(error instanceof Error ? error.message : t.adminUi.uploadFailed);
+          errors.push(error instanceof Error ? error.message : tRef.current.adminUi.uploadFailed);
         } finally {
           completedCount++;
           setUploadProgress((completedCount / uploadItems.length) * 100);
@@ -663,52 +807,85 @@ export default function ImageUpload({
       }
     };
 
-    // 启动并发上传
     await Promise.all(Array.from({ length: workerCount }, () => processFile()));
 
-    // 如果有错误但也有成功的上传，显示部分成功的消息
+    if (batchSignal?.aborted) {
+      return { uploaded: successfulResults, cancelled: true };
+    }
+
     if (errors.length > 0 && successfulResults.length > 0) {
       console.warn("部分文件上传失败:", errors);
     } else if (errors.length > 0) {
       throw new Error(
-        t.adminImages.allFilesUploadFailed.replace('{errors}', errors.join(', '))
+        tRef.current.adminImages.allFilesUploadFailed.replace("{errors}", errors.join(", "))
       );
     }
 
-    return successfulResults;
+    return { uploaded: successfulResults, cancelled: false };
   };
 
   // 重试单个文件
-  const retryFile = async (index: number) => {
-    const fileState = fileStates[index];
+  const retryFile = async (fileId: string) => {
+    if (isUploading) return;
+    const index = fileStatesRef.current.findIndex((fs) => fs.id === fileId);
+    if (index === -1) return;
+    const fileState = fileStatesRef.current[index];
     if (fileState.status !== "failed") return;
 
-    updateFileState(index, {
+    const controller = new AbortController();
+    batchAbortControllerRef.current = controller;
+    setCurrentBatchTotal(1);
+    setUploading(true);
+    setUploadProgress(0);
+
+    updateFileState(fileId, {
       status: "uploading",
       error: undefined,
       retryCount: fileState.retryCount + 1,
     });
 
     try {
-      const uploadedImages = await uploadWithConcurrencyLimit([{ fileState, index }], 1);
-      uploadedImages.forEach((image: Image) => onUploadSuccess?.(image));
-      success(t.adminImages.retrySuccess, t.adminImages.retrySuccessMessage.replace('{name}', fileState.file.name), 3000);
+      const { uploaded, cancelled } = await uploadWithConcurrencyLimit(
+        [{ fileState: { ...fileState, retryCount: fileState.retryCount + 1 }, index }],
+        1,
+        controller.signal
+      );
+      if (uploaded.length > 0) {
+        onUploadSuccess?.(uploaded[uploaded.length - 1]);
+      }
+      if (!cancelled && uploaded.length > 0) {
+        success(
+          t.adminImages.retrySuccess,
+          t.adminImages.retrySuccessMessage.replace("{name}", fileState.file.name),
+          3000
+        );
+      }
     } catch (error) {
       showError(
         t.adminUi.retryFailed,
         error instanceof Error ? error.message : t.adminUi.unknownError,
         4000
       );
+    } finally {
+      if (batchAbortControllerRef.current === controller) {
+        batchAbortControllerRef.current = null;
+      }
+      setUploading(false);
+      setUploadProgress(0);
+      setCurrentBatchTotal(0);
     }
   };
 
   // 重试所有失败的文件
   const retryAllFailed = async () => {
-    const failedItems = fileStates
+    if (isUploading) return;
+    const failedItems = fileStatesRef.current
       .map((fs, idx) => ({ fileState: fs, index: idx }))
       .filter(({ fileState }) => fileState.status === "failed");
     if (failedItems.length === 0) return;
 
+    const controller = new AbortController();
+    batchAbortControllerRef.current = controller;
     setCurrentBatchTotal(failedItems.length);
     setUploading(true);
     setUploadProgress(0);
@@ -716,20 +893,31 @@ export default function ImageUpload({
     let uploadedImages: Image[] = [];
 
     try {
-      // 更新所有失败文件的状态
-      failedItems.forEach(({ fileState, index }) => {
-        updateFileState(index, {
-          status: "uploading",
-          error: undefined,
-          retryCount: fileState.retryCount + 1,
-        });
-      });
-
-      uploadedImages = await uploadWithConcurrencyLimit(
-        failedItems,
-        UPLOAD_CONCURRENCY_LIMIT
+      const failedIds = new Set(failedItems.map(({ fileState }) => fileState.id));
+      setFileStates((prev) =>
+        prev.map((fs) =>
+          failedIds.has(fs.id)
+            ? { ...fs, status: "pending", error: undefined, retryCount: fs.retryCount + 1 }
+            : fs
+        )
       );
-      uploadedImages.forEach((image: Image) => onUploadSuccess?.(image));
+
+      const { uploaded, cancelled } = await uploadWithConcurrencyLimit(
+        failedItems.map(({ fileState, index }) => ({
+          fileState: { ...fileState, retryCount: fileState.retryCount + 1 },
+          index,
+        })),
+        UPLOAD_CONCURRENCY_LIMIT,
+        controller.signal
+      );
+      uploadedImages = uploaded;
+      if (uploadedImages.length > 0) {
+        onUploadSuccess?.(uploadedImages[uploadedImages.length - 1]);
+      }
+
+      if (cancelled) {
+        return;
+      }
 
       const retrySuccessCount = uploadedImages.length;
       const retryFailCount = failedItems.length - retrySuccessCount;
@@ -738,12 +926,16 @@ export default function ImageUpload({
         showError(
           t.adminUi.partialRetryFailed,
           t.adminUi.retrySummary
-            .replace('{success}', String(retrySuccessCount))
-            .replace('{failed}', String(retryFailCount)),
+            .replace("{success}", String(retrySuccessCount))
+            .replace("{failed}", String(retryFailCount)),
           6000
         );
       } else {
-        success(t.adminImages.retryAllSuccess, t.adminImages.retryAllSuccessMessage.replace('{count}', String(retrySuccessCount)), 4000);
+        success(
+          t.adminImages.retryAllSuccess,
+          t.adminImages.retryAllSuccessMessage.replace("{count}", String(retrySuccessCount)),
+          4000
+        );
       }
     } catch (error) {
       console.error("重试失败:", error);
@@ -754,12 +946,15 @@ export default function ImageUpload({
         t.adminUi.retryFailed,
         retrySuccessCount > 0
           ? t.adminUi.retrySummary
-            .replace('{success}', String(retrySuccessCount))
-            .replace('{failed}', String(retryFailCount))
+            .replace("{success}", String(retrySuccessCount))
+            .replace("{failed}", String(retryFailCount))
           : error instanceof Error ? error.message : t.adminUi.unknownError,
         6000
       );
     } finally {
+      if (batchAbortControllerRef.current === controller) {
+        batchAbortControllerRef.current = null;
+      }
       setUploading(false);
       setUploadProgress(0);
       setCurrentBatchTotal(0);
@@ -868,28 +1063,36 @@ export default function ImageUpload({
   };
 
   const handleUpload = async () => {
-    const pendingFiles = fileStates.filter((fs) => fs.status === "pending");
-    if (pendingFiles.length === 0) return;
+    if (isUploading) return;
+    const pendingIndices = fileStatesRef.current
+      .map((fs, idx) => ({ fs, idx }))
+      .filter(({ fs }) => fs.status === "pending");
+    if (pendingIndices.length === 0) return;
 
-    setCurrentBatchTotal(pendingFiles.length);
+    const controller = new AbortController();
+    batchAbortControllerRef.current = controller;
+    setCurrentBatchTotal(pendingIndices.length);
     setUploading(true);
     setUploadProgress(0);
 
     let uploadedImages: Image[] = [];
 
     try {
-      // 降低并发数量，避免触发限流（降到3）
-      const pendingIndices = fileStates
-        .map((fs, idx) => ({ fs, idx }))
-        .filter(({ fs }) => fs.status === "pending");
-
-      uploadedImages = await uploadWithConcurrencyLimit(
+      const { uploaded, cancelled } = await uploadWithConcurrencyLimit(
         pendingIndices.map(({ fs, idx }) => ({ fileState: fs, index: idx })),
-        UPLOAD_CONCURRENCY_LIMIT
+        UPLOAD_CONCURRENCY_LIMIT,
+        controller.signal
       );
+      uploadedImages = uploaded;
 
-      // 通知父组件上传成功
-      uploadedImages.forEach((image: Image) => onUploadSuccess?.(image));
+      // 批次结束后仅通知一次父组件刷新，避免 N 次并发 /api/admin/summary 请求
+      if (uploadedImages.length > 0) {
+        onUploadSuccess?.(uploadedImages[uploadedImages.length - 1]);
+      }
+
+      if (cancelled) {
+        return;
+      }
 
       // 只清除成功的文件和标签
       setTags("");
@@ -898,7 +1101,7 @@ export default function ImageUpload({
       }
 
       const successCount = uploadedImages.length;
-      const failedCount = pendingFiles.length - successCount;
+      const failedCount = pendingIndices.length - successCount;
 
       if (failedCount > 0) {
         showError(
@@ -912,7 +1115,7 @@ export default function ImageUpload({
     } catch (error) {
       console.error("上传失败:", error);
       const successCount = uploadedImages.length;
-      const failedCount = Math.max(pendingFiles.length - successCount, 0);
+      const failedCount = Math.max(pendingIndices.length - successCount, 0);
 
       if (successCount > 0) {
         showError(
@@ -928,6 +1131,9 @@ export default function ImageUpload({
         );
       }
     } finally {
+      if (batchAbortControllerRef.current === controller) {
+        batchAbortControllerRef.current = null;
+      }
       setUploading(false);
       setUploadProgress(0);
       setCurrentBatchTotal(0);
@@ -1328,7 +1534,7 @@ export default function ImageUpload({
 
         {/* Upload Button */}
         {selectedProvider !== "custom" && (
-          <div className="admin-upload-submit flex justify-center">
+          <div className="admin-upload-submit flex justify-center gap-2">
             <button
               type="button"
               onClick={handleUpload}
@@ -1356,6 +1562,20 @@ export default function ImageUpload({
                 <>{t.adminUi.startUpload} <span aria-hidden>❀</span></>
               )}
             </button>
+            {uploading && (
+              <button
+                type="button"
+                onClick={cancelUpload}
+                className={cn(
+                  "px-4 py-2 border transition-colors rounded-lg",
+                  isLight
+                    ? "bg-white border-gray-300 text-red-600 hover:bg-red-50 hover:border-red-200"
+                    : "bg-gray-800 border-gray-600 text-red-400 hover:bg-red-900/20 hover:border-red-800"
+                )}
+              >
+                {t.common.cancel}
+              </button>
+            )}
           </div>
         )}
 
@@ -1403,7 +1623,7 @@ export default function ImageUpload({
                 {t.adminImages.retryAllFailed.replace("{count}", String(failedFilesCount))}
               </button>
             )}
-            {fileStates.some((fs) => fs.status === "success") && (
+            {hasSuccessFiles && (
               <button
                 type="button"
                 onClick={clearSuccessful}
@@ -1441,20 +1661,21 @@ export default function ImageUpload({
 
         {/* File List */}
         {fileStates.length > 0 ? (
+          <>
           <div className="admin-upload-queue space-y-1 max-h-96 overflow-y-auto rounded-lg">
-            {fileStates.map((fileState, index) => {
+            {visibleFileStates.map((fileState) => {
               const queueProgress = getQueueProgress(fileState);
 
               return (
                 <article
-                  key={`${fileState.file.name}-${fileState.file.lastModified}-${index}`}
+                  key={fileState.id}
                   className={cn("admin-upload-queue-item", `is-${fileState.status}`)}
                 >
                   <div className="admin-upload-queue-thumbnail" aria-hidden="true">
                     {fileState.previewUrl ? (
                       // Object URLs are generated from the user's local files, so Next/Image cannot optimize them.
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img src={fileState.previewUrl} alt="" />
+                      <img src={fileState.previewUrl} alt="" loading="lazy" decoding="async" />
                     ) : (
                       <UploadSprite kind="image" className="uploadArtwork uploadArtworkImage" />
                     )}
@@ -1466,7 +1687,7 @@ export default function ImageUpload({
                         {fileState.status === "failed" && (
                           <button
                             type="button"
-                            onClick={() => retryFile(index)}
+                            onClick={() => retryFile(fileState.id)}
                             disabled={uploading}
                             className="admin-upload-queue-retry"
                             title={t.adminImages.retry}
@@ -1477,8 +1698,8 @@ export default function ImageUpload({
                         )}
                         <button
                           type="button"
-                          onClick={() => removeFile(index)}
-                          disabled={fileState.status === "uploading"}
+                          onClick={() => removeFile(fileState.id)}
+                          disabled={uploading || fileState.status === "uploading"}
                           className="admin-upload-queue-remove"
                           title={t.adminImages.remove}
                           aria-label={t.adminImages.remove}
@@ -1523,6 +1744,42 @@ export default function ImageUpload({
               );
             })}
           </div>
+          {totalQueuePages > 1 && (
+            <div className="flex items-center justify-between gap-2 pt-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setQueuePage((page) => Math.max(1, page - 1))}
+                disabled={safeQueuePage <= 1}
+                className={cn(
+                  "px-2 py-1 border rounded-lg transition-colors",
+                  isLight
+                    ? "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"
+                    : "bg-gray-800 border-gray-600 text-gray-200 hover:bg-gray-700",
+                  safeQueuePage <= 1 && "opacity-50 cursor-not-allowed"
+                )}
+              >
+                {t.common.prev}
+              </button>
+              <span className={isLight ? "text-gray-600" : "text-gray-300"}>
+                {safeQueuePage} / {totalQueuePages} ({fileStates.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setQueuePage((page) => Math.min(totalQueuePages, page + 1))}
+                disabled={safeQueuePage >= totalQueuePages}
+                className={cn(
+                  "px-2 py-1 border rounded-lg transition-colors",
+                  isLight
+                    ? "bg-white border-gray-300 text-gray-700 hover:bg-gray-50"
+                    : "bg-gray-800 border-gray-600 text-gray-200 hover:bg-gray-700",
+                  safeQueuePage >= totalQueuePages && "opacity-50 cursor-not-allowed"
+                )}
+              >
+                {t.common.next}
+              </button>
+            </div>
+          )}
+          </>
         ) : (
           <div className="admin-upload-queue-empty">
             {t.adminUi.chooseImagesForQueue}

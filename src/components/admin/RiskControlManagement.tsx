@@ -32,6 +32,28 @@ interface RiskControlManagementProps {
   onRefresh: () => void;
 }
 
+function RiskToggle({
+  checked,
+  onChange,
+  label
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onChange(!checked)}
+      className={cn(styles.toggle, checked && styles.toggleOn)}
+      aria-pressed={checked}
+      aria-label={label}
+    >
+      <span className={styles.toggleKnob} />
+    </button>
+  );
+}
+
 export default function RiskControlManagement({ config, whitelist, onRefresh }: RiskControlManagementProps) {
   const { t } = useLocale();
   const { adminFetch } = useAdminApi();
@@ -89,8 +111,8 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
         })
       });
       if (!response.ok) {
-        const data = await response.json();
-        showError(t.adminSecurity.riskControlSaveFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.riskControlSaveFailed, data?.error?.message || `HTTP ${response.status}`);
         return;
       }
       success(t.adminSecurity.riskControlSaveSuccess);
@@ -120,8 +142,8 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
         })
       });
       if (!response.ok) {
-        const data = await response.json();
-        showError(t.adminSecurity.whitelistAddFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.whitelistAddFailed, data?.error?.message || `HTTP ${response.status}`);
         return;
       }
       success(t.adminSecurity.whitelistAddSuccess);
@@ -146,8 +168,8 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
         })
       });
       if (!response.ok) {
-        const data = await response.json();
-        showError(t.adminSecurity.whitelistUpdateFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.whitelistUpdateFailed, data?.error?.message || `HTTP ${response.status}`);
         return;
       }
       success(t.adminSecurity.whitelistUpdateSuccess);
@@ -168,8 +190,8 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
         body: JSON.stringify({ id: entry.id })
       });
       if (!response.ok) {
-        const data = await response.json();
-        showError(t.adminSecurity.whitelistDeleteFailed, data.error?.message || t.adminSecurity.unknownError);
+        const data = await response.json().catch(() => null);
+        showError(t.adminSecurity.whitelistDeleteFailed, data?.error?.message || `HTTP ${response.status}`);
         return;
       }
       success(t.adminSecurity.whitelistDeleteSuccess);
@@ -178,26 +200,6 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
       showError(t.adminSecurity.whitelistDeleteFailed, String(error));
     }
   };
-
-  const Toggle = ({
-    checked,
-    onChange,
-    label
-  }: {
-    checked: boolean;
-    onChange: (value: boolean) => void;
-    label: string;
-  }) => (
-    <button
-      type="button"
-      onClick={() => onChange(!checked)}
-      className={cn(styles.toggle, checked && styles.toggleOn)}
-      aria-pressed={checked}
-      aria-label={label}
-    >
-      <span className={styles.toggleKnob} />
-    </button>
-  );
 
   return (
     <>
@@ -229,7 +231,7 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
               <h4 className={styles.cardTitle}>{t.adminSecurity.guardStatus}</h4>
               <p className={styles.cardDesc}>{t.adminSecurity.guardStatusDesc}</p>
             </div>
-            <Toggle
+            <RiskToggle
               checked={form.guardEnabled}
               onChange={(value) => updateForm({ guardEnabled: value })}
               label={t.adminSecurity.guardStatus}
@@ -240,7 +242,7 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
               <h4 className={styles.cardTitle}>{t.adminSecurity.autoGuard}</h4>
               <p className={styles.cardDesc}>{t.adminSecurity.autoGuardDesc}</p>
             </div>
-            <Toggle
+            <RiskToggle
               checked={form.guardAutoEnabled}
               onChange={(value) => updateForm({ guardAutoEnabled: value })}
               label={t.adminSecurity.autoGuard}
@@ -251,7 +253,7 @@ export default function RiskControlManagement({ config, whitelist, onRefresh }: 
               <h4 className={styles.cardTitle}>{t.adminSecurity.whitelistOnlyMode}</h4>
               <p className={styles.cardDesc}>{t.adminSecurity.whitelistOnlyModeDesc}</p>
             </div>
-            <Toggle
+            <RiskToggle
               checked={form.whitelistOnlyEnabled}
               onChange={(value) => updateForm({ whitelistOnlyEnabled: value })}
               label={t.adminSecurity.whitelistOnlyMode}
