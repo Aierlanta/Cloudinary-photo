@@ -76,7 +76,9 @@ interface StorageProvider {
 }
 
 type UploadStrategy = "manual" | "round-robin" | "random" | "available-first";
-const UPLOAD_CONCURRENCY_LIMIT = 3;
+export const UPLOAD_CONCURRENCY_CEILING = 5;
+export const UPLOAD_CONCURRENCY_RATE_LIMIT_FLOOR = 2;
+export const UPLOAD_CONCURRENCY_RAMP_UP_SUCCESSES = 5;
 const DEFAULT_UPLOAD_REQUEST_TIMEOUT_MS = 60_000;
 const QUEUE_PAGE_SIZE = 50;
 
@@ -94,6 +96,119 @@ class UploadCancelledError extends Error {
   constructor() {
     super("Upload cancelled");
     this.name = "UploadCancelledError";
+  }
+}
+
+export class AdaptiveUploadConcurrencyController {
+  readonly ceiling: number;
+  readonly rateLimitFloor: number;
+  readonly rampUpThreshold: number;
+  private currentLimit: number;
+  private inFlight = 0;
+  private consecutiveSuccesses = 0;
+  private rateLimitEpoch = 0;
+  private waiters: Array<{
+    wake: () => void;
+    reject: (error: Error) => void;
+  }> = [];
+
+  constructor(
+    ceiling: number = UPLOAD_CONCURRENCY_CEILING,
+    rateLimitFloor: number = UPLOAD_CONCURRENCY_RATE_LIMIT_FLOOR,
+    rampUpThreshold: number = UPLOAD_CONCURRENCY_RAMP_UP_SUCCESSES
+  ) {
+    this.ceiling = Math.max(1, Math.floor(ceiling));
+    this.rateLimitFloor = Math.min(this.ceiling, Math.max(1, Math.floor(rateLimitFloor)));
+    this.rampUpThreshold = Math.max(1, Math.floor(rampUpThreshold));
+    this.currentLimit = this.ceiling;
+  }
+
+  getLimit(): number {
+    return this.currentLimit;
+  }
+
+  getInFlight(): number {
+    return this.inFlight;
+  }
+
+  acquire(signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) {
+      return Promise.reject(new UploadCancelledError());
+    }
+
+    if (this.inFlight < this.currentLimit) {
+      this.inFlight += 1;
+      return Promise.resolve(this.rateLimitEpoch);
+    }
+
+    return new Promise<number>((resolve, reject) => {
+      const waiter = {
+        wake: () => {
+          if (signal) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          this.inFlight += 1;
+          resolve(this.rateLimitEpoch);
+        },
+        reject: (error: Error) => {
+          if (signal) {
+            signal.removeEventListener("abort", onAbort);
+          }
+          reject(error);
+        },
+      };
+
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.waiters.splice(idx, 1);
+        }
+        reject(new UploadCancelledError());
+      };
+
+      this.waiters.push(waiter);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
+  release(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    this.drainWaiters();
+  }
+
+  onRateLimit(): void {
+    this.rateLimitEpoch += 1;
+    this.consecutiveSuccesses = 0;
+    this.currentLimit = Math.min(this.ceiling, Math.min(this.currentLimit, this.rateLimitFloor));
+  }
+
+  onSuccess(acquiredEpoch?: number): void {
+    if (acquiredEpoch !== undefined && acquiredEpoch !== this.rateLimitEpoch) {
+      return;
+    }
+
+    if (this.currentLimit >= this.ceiling) {
+      this.consecutiveSuccesses = 0;
+      return;
+    }
+
+    this.consecutiveSuccesses += 1;
+    if (this.consecutiveSuccesses >= this.rampUpThreshold) {
+      this.consecutiveSuccesses = 0;
+      this.currentLimit = Math.min(this.ceiling, this.currentLimit + 1);
+      this.drainWaiters();
+    }
+  }
+
+  private drainWaiters(): void {
+    while (this.inFlight < this.currentLimit && this.waiters.length > 0) {
+      const next = this.waiters.shift();
+      if (next) {
+        next.wake();
+      }
+    }
   }
 }
 
@@ -564,14 +679,19 @@ export default function ImageUpload({
     return candidates[0].id;
   };
 
-  // 限制并发上传的函数
+  // 自适应并发上传的函数（默认上限 5，触发 429 降为 2，连续 5 次成功回升 +1）
   const uploadWithConcurrencyLimit = async (
     uploadItems: UploadQueueItem[],
-    maxConcurrency: number = UPLOAD_CONCURRENCY_LIMIT,
+    maxConcurrency: number = UPLOAD_CONCURRENCY_CEILING,
     batchSignal?: AbortSignal
   ): Promise<{ uploaded: Image[]; cancelled: boolean }> => {
     if (uploadItems.length === 0) return { uploaded: [], cancelled: false };
 
+    const concurrencyController = new AdaptiveUploadConcurrencyController(
+      maxConcurrency,
+      UPLOAD_CONCURRENCY_RATE_LIMIT_FLOOR,
+      UPLOAD_CONCURRENCY_RAMP_UP_SUCCESSES
+    );
     const successfulResults: Image[] = [];
     const errors: string[] = [];
     let completedCount = 0;
@@ -672,107 +792,138 @@ export default function ImageUpload({
       let rateLimitRetries = 0;
 
       while (true) {
-        await waitForSharedCooldown();
-
-        const formData = new FormData();
-        formData.append("file", currentFile);
-        formData.append("provider", selectedProvider);
-        if (groupId) formData.append("groupId", groupId);
-        if (tags) formData.append("tags", tags);
-        const targetNodeId = resolveTargetNodeId(fileIndex);
-
-        let response: Response;
-        try {
-          response = await fetchWithRequestTimeout(targetNodeId, formData);
-        } catch (error) {
-          if (error instanceof UploadCancelledError || batchSignal?.aborted) {
-            throw new UploadCancelledError();
+        let acquiredEpoch: number;
+        while (true) {
+          await waitForSharedCooldown();
+          acquiredEpoch = await concurrencyController.acquire(batchSignal);
+          if (rateLimitResumeAtRef.current > Date.now()) {
+            concurrencyController.release();
+            continue;
           }
-          if (attempt < RETRY_CONFIG.maxRetries) {
+          break;
+        }
+
+        let slotReleased = false;
+        const releaseSlot = () => {
+          if (!slotReleased) {
+            slotReleased = true;
+            concurrencyController.release();
+          }
+        };
+
+        try {
+          const formData = new FormData();
+          formData.append("file", currentFile);
+          formData.append("provider", selectedProvider);
+          if (groupId) formData.append("groupId", groupId);
+          if (tags) formData.append("tags", tags);
+          const targetNodeId = resolveTargetNodeId(fileIndex);
+
+          let response: Response;
+          try {
+            response = await fetchWithRequestTimeout(targetNodeId, formData);
+          } catch (error) {
+            releaseSlot();
+            if (error instanceof UploadCancelledError || batchSignal?.aborted) {
+              throw new UploadCancelledError();
+            }
+            if (attempt < RETRY_CONFIG.maxRetries) {
+              const retryDelay = calculateRetryDelay(attempt, false);
+              console.warn(
+                `上传 ${currentFile.name} 网络/超时错误，${retryDelay}ms后重试（第${attempt + 1}次重试）：`,
+                error
+              );
+              attempt += 1;
+              await waitWithSignal(retryDelay, batchSignal);
+              continue;
+            }
+
+            const errorMessage = tRef.current.adminImages.uploadFileFailed
+              .replace("{name}", currentFile.name)
+              .replace(
+                "{message}",
+                error instanceof Error ? error.message : tRef.current.adminLogin.networkError
+              );
+            updateFileState(fileId, {
+              status: "failed",
+              error: errorMessage,
+            });
+            throw new Error(errorMessage);
+          }
+
+          if (response.ok) {
+            concurrencyController.onSuccess(acquiredEpoch);
+            releaseSlot();
+            const data = await response.json();
+            updateFileState(fileId, {
+              status: "success",
+              error: undefined,
+              uploadedImage: data.data.image,
+            });
+            return data.data.image as Image;
+          }
+
+          // HTTP 错误与网络错误完全分离：非可重试 4xx 绝不误走网络重试或二次包装
+          const status = response.status;
+          const isRateLimit = status === 429;
+          const isRetryableHttp = RETRY_CONFIG.retryableStatusCodes.includes(status);
+
+          if (isRateLimit) {
+            concurrencyController.onRateLimit();
+          }
+
+          if (isRateLimit && rateLimitRetries < RETRY_CONFIG.maxRateLimitRetries) {
+            const retryAfterMs =
+              parseRetryAfterMs(response.headers?.get?.("Retry-After")) ??
+              calculateRetryDelay(rateLimitRetries, true);
+            rateLimitResumeAtRef.current = Math.max(
+              rateLimitResumeAtRef.current,
+              Date.now() + retryAfterMs
+            );
+            releaseSlot();
+            console.warn(
+              `上传 ${currentFile.name} 触发限流 (429)，并发降至 ${concurrencyController.getLimit()}，所有并发任务暂停 ${retryAfterMs}ms 后重试（第${rateLimitRetries + 1}次）`
+            );
+            rateLimitRetries += 1;
+            await waitForSharedCooldown();
+            continue;
+          }
+
+          releaseSlot();
+
+          if (!isRateLimit && isRetryableHttp && attempt < RETRY_CONFIG.maxRetries) {
             const retryDelay = calculateRetryDelay(attempt, false);
             console.warn(
-              `上传 ${currentFile.name} 网络/超时错误，${retryDelay}ms后重试（第${attempt + 1}次重试）：`,
-              error
+              `上传 ${currentFile.name} 失败 (状态码: ${status})，${retryDelay}ms后重试（第${attempt + 1}次重试）`
             );
             attempt += 1;
             await waitWithSignal(retryDelay, batchSignal);
             continue;
           }
 
-          const errorMessage = tRef.current.adminImages.uploadFileFailed
+          let errorMessage = tRef.current.adminImages.uploadFileFailedWithStatus
             .replace("{name}", currentFile.name)
-            .replace(
-              "{message}",
-              error instanceof Error ? error.message : tRef.current.adminLogin.networkError
-            );
+            .replace("{status}", String(status));
+          try {
+            const errorData = await response.json();
+            if (errorData?.error?.message) {
+              errorMessage = tRef.current.adminImages.uploadFileFailed
+                .replace("{name}", currentFile.name)
+                .replace("{message}", errorData.error.message);
+            }
+          } catch {
+            // 忽略非 JSON 错误响应
+          }
+
           updateFileState(fileId, {
             status: "failed",
             error: errorMessage,
           });
-          throw new Error(errorMessage);
+
+          throw new UploadHttpError(errorMessage, status, false);
+        } finally {
+          releaseSlot();
         }
-
-        if (response.ok) {
-          const data = await response.json();
-          updateFileState(fileId, {
-            status: "success",
-            error: undefined,
-            uploadedImage: data.data.image,
-          });
-          return data.data.image as Image;
-        }
-
-        // HTTP 错误与网络错误完全分离：非可重试 4xx 绝不误走网络重试或二次包装
-        const status = response.status;
-        const isRateLimit = status === 429;
-        const isRetryableHttp = RETRY_CONFIG.retryableStatusCodes.includes(status);
-
-        if (isRateLimit && rateLimitRetries < RETRY_CONFIG.maxRateLimitRetries) {
-          const retryAfterMs =
-            parseRetryAfterMs(response.headers?.get?.("Retry-After")) ??
-            calculateRetryDelay(rateLimitRetries, true);
-          rateLimitResumeAtRef.current = Math.max(
-            rateLimitResumeAtRef.current,
-            Date.now() + retryAfterMs
-          );
-          console.warn(
-            `上传 ${currentFile.name} 触发限流 (429)，所有并发任务暂停 ${retryAfterMs}ms 后重试（第${rateLimitRetries + 1}次）`
-          );
-          rateLimitRetries += 1;
-          await waitForSharedCooldown();
-          continue;
-        }
-
-        if (!isRateLimit && isRetryableHttp && attempt < RETRY_CONFIG.maxRetries) {
-          const retryDelay = calculateRetryDelay(attempt, false);
-          console.warn(
-            `上传 ${currentFile.name} 失败 (状态码: ${status})，${retryDelay}ms后重试（第${attempt + 1}次重试）`
-          );
-          attempt += 1;
-          await waitWithSignal(retryDelay, batchSignal);
-          continue;
-        }
-
-        let errorMessage = tRef.current.adminImages.uploadFileFailedWithStatus
-          .replace("{name}", currentFile.name)
-          .replace("{status}", String(status));
-        try {
-          const errorData = await response.json();
-          if (errorData?.error?.message) {
-            errorMessage = tRef.current.adminImages.uploadFileFailed
-              .replace("{name}", currentFile.name)
-              .replace("{message}", errorData.error.message);
-          }
-        } catch {
-          // 忽略非 JSON 错误响应
-        }
-
-        updateFileState(fileId, {
-          status: "failed",
-          error: errorMessage,
-        });
-
-        throw new UploadHttpError(errorMessage, status, false);
       }
     };
 
@@ -907,7 +1058,7 @@ export default function ImageUpload({
           fileState: { ...fileState, retryCount: fileState.retryCount + 1 },
           index,
         })),
-        UPLOAD_CONCURRENCY_LIMIT,
+        UPLOAD_CONCURRENCY_CEILING,
         controller.signal
       );
       uploadedImages = uploaded;
@@ -1080,7 +1231,7 @@ export default function ImageUpload({
     try {
       const { uploaded, cancelled } = await uploadWithConcurrencyLimit(
         pendingIndices.map(({ fs, idx }) => ({ fileState: fs, index: idx })),
-        UPLOAD_CONCURRENCY_LIMIT,
+        UPLOAD_CONCURRENCY_CEILING,
         controller.signal
       );
       uploadedImages = uploaded;

@@ -38,8 +38,14 @@ jest.mock("@/hooks/useLocale", () => {
 
 // 延迟加载组件，确保上面的 mock 已生效
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const ImageUpload = require("@/components/admin/ImageUpload")
-  .default as typeof import("@/components/admin/ImageUpload").default;
+const ImageUploadModule = require("@/components/admin/ImageUpload") as typeof import("@/components/admin/ImageUpload");
+const ImageUpload = ImageUploadModule.default;
+const {
+  AdaptiveUploadConcurrencyController,
+  UPLOAD_CONCURRENCY_CEILING,
+  UPLOAD_CONCURRENCY_RATE_LIMIT_FLOOR,
+  UPLOAD_CONCURRENCY_RAMP_UP_SUCCESSES,
+} = ImageUploadModule;
 
 function createJsonResponse(data: any, ok = true, status = 200): Response {
   return {
@@ -709,4 +715,180 @@ describe("ImageUpload 批量文件上传稳定性与重试保护", () => {
 
     expect(uploadCalls).toBe(4);
   }, 20000);
+
+  it("自适应并发控制器：默认上限 5，429 降为 2，连续 5 次成功回升 +1 且不超过上限", async () => {
+    const controller = new AdaptiveUploadConcurrencyController();
+    expect(controller.getLimit()).toBe(UPLOAD_CONCURRENCY_CEILING);
+    expect(UPLOAD_CONCURRENCY_CEILING).toBe(5);
+    expect(UPLOAD_CONCURRENCY_RATE_LIMIT_FLOOR).toBe(2);
+    expect(UPLOAD_CONCURRENCY_RAMP_UP_SUCCESSES).toBe(5);
+
+    // 占满初始 5 槽位
+    const initialEpochs = await Promise.all(
+      Array.from({ length: 5 }, () => controller.acquire())
+    );
+    expect(controller.getInFlight()).toBe(5);
+
+    // 触发 429：立即降为 2
+    controller.onRateLimit();
+    expect(controller.getLimit()).toBe(2);
+
+    // 429 之前发出的请求成功（旧 epoch）不应推动并发回升
+    for (const oldEpoch of initialEpochs) {
+      controller.onSuccess(oldEpoch);
+      controller.release();
+    }
+    expect(controller.getLimit()).toBe(2);
+    expect(controller.getInFlight()).toBe(0);
+
+    // 在限流后仅允许 2 个并发；第 3 个需等待
+    const epoch1 = await controller.acquire();
+    const epoch2 = await controller.acquire();
+    let thirdAcquired = false;
+    const thirdPromise = controller.acquire().then((epoch) => {
+      thirdAcquired = true;
+      return epoch;
+    });
+    await Promise.resolve();
+    expect(thirdAcquired).toBe(false);
+
+    // 模拟 4 次连续成功，仍保持 2
+    for (let i = 0; i < 4; i++) {
+      controller.onSuccess(epoch1);
+    }
+    expect(controller.getLimit()).toBe(2);
+    expect(thirdAcquired).toBe(false);
+
+    // 第 5 次连续成功：回升至 3，并立即唤醒第 3 个等待者
+    controller.onSuccess(epoch2);
+    expect(controller.getLimit()).toBe(3);
+    const epoch3 = await thirdPromise;
+    expect(thirdAcquired).toBe(true);
+    expect(controller.getInFlight()).toBe(3);
+
+    controller.release();
+    controller.release();
+    controller.release();
+
+    // 再连续 5 次成功 -> 4，再 5 次 -> 5，再 5 次仍不超过上限 5
+    for (let i = 0; i < 5; i++) controller.onSuccess(epoch3);
+    expect(controller.getLimit()).toBe(4);
+    for (let i = 0; i < 5; i++) controller.onSuccess(epoch3);
+    expect(controller.getLimit()).toBe(5);
+    for (let i = 0; i < 10; i++) controller.onSuccess(epoch3);
+    expect(controller.getLimit()).toBe(5);
+
+    // 再次 429 立即回到 2，且排队中的 acquire 响应 AbortSignal
+    controller.onRateLimit();
+    expect(controller.getLimit()).toBe(2);
+    await controller.acquire();
+    await controller.acquire();
+    const abortCtrl = new AbortController();
+    const abortedAcquire = controller.acquire(abortCtrl.signal);
+    abortCtrl.abort();
+    await expect(abortedAcquire).rejects.toMatchObject({ name: "UploadCancelledError" });
+    controller.release();
+    controller.release();
+  });
+
+  it("批量上传达到默认并发上限 5，遇 429 后降为 2 并在连续 5 次成功后回升至 3", async () => {
+    const TOTAL_FILES = 12;
+    let totalUploadRequests = 0;
+    let inFlight = 0;
+    let peakBeforeRateLimit = 0;
+    let rateLimitTriggeredAt = 0;
+    let postRateLimitSuccesses = 0;
+    let postRateLimitPhasePeak = 0;
+    let afterRampUpPeak = 0;
+    let rampUpReached = false;
+
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/admin/storage/providers") {
+        return createJsonResponse(defaultProvidersResponse);
+      }
+      if (url === "/api/admin/swarm/config") {
+        return createSwarmConfigResponse();
+      }
+      if (url === "/api/admin/images") {
+        totalUploadRequests += 1;
+        const callSeq = totalUploadRequests;
+        const startedAfterRateLimit = rateLimitTriggeredAt > 0 && Date.now() >= rateLimitTriggeredAt;
+
+        inFlight += 1;
+        if (rateLimitTriggeredAt === 0) {
+          peakBeforeRateLimit = Math.max(peakBeforeRateLimit, inFlight);
+        } else if (startedAfterRateLimit) {
+          if (!rampUpReached) {
+            postRateLimitPhasePeak = Math.max(postRateLimitPhasePeak, inFlight);
+          } else {
+            afterRampUpPeak = Math.max(afterRampUpPeak, inFlight);
+          }
+        }
+
+        // 稍微延迟以稳定观察并发度
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        // 第 1 个请求返回 429（携带 Retry-After: 1），此时初始 5 并发已建立
+        if (callSeq === 1) {
+          rateLimitTriggeredAt = Date.now() + 900;
+          inFlight -= 1;
+          return {
+            ok: false,
+            status: 429,
+            headers: {
+              get: (name: string) => (name.toLowerCase() === "retry-after" ? "1" : null),
+            },
+            json: jest.fn().mockResolvedValue({ error: { message: "Too Many Requests" } }),
+          } as unknown as Response;
+        }
+
+        inFlight -= 1;
+        if (startedAfterRateLimit) {
+          postRateLimitSuccesses += 1;
+          if (postRateLimitSuccesses >= 5) {
+            rampUpReached = true;
+          }
+        }
+        return createMockImageResponse(`adaptive-${callSeq}.png`, callSeq);
+      }
+      throw new Error(`Unexpected fetch url: ${url}`);
+    }) as jest.Mock;
+
+    global.fetch = fetchMock as any;
+    const onUploadSuccess = jest.fn();
+
+    const { container } = render(
+      <ImageUpload groups={groups} onUploadSuccess={onUploadSuccess} />
+    );
+
+    selectFiles(
+      container,
+      Array.from({ length: TOTAL_FILES }, (_, i) => createImageFile(`batch-${i + 1}.png`))
+    );
+
+    const startBtn = screen.getByRole("button", {
+      name: new RegExp(translations.adminUi.startUpload),
+    });
+    fireEvent.click(startBtn);
+
+    await waitFor(
+      () => {
+        expect(successMock).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 10000 }
+    );
+
+    // 初始并发可达到上限 5（高于旧版硬编码 3）
+    expect(peakBeforeRateLimit).toBe(5);
+    // 429 冷却后并发严格降至 2
+    expect(postRateLimitPhasePeak).toBeLessThanOrEqual(2);
+    expect(postRateLimitPhasePeak).toBeGreaterThanOrEqual(1);
+    // 连续 5 次 post-429 成功后回升至 3
+    expect(rampUpReached).toBe(true);
+    expect(afterRampUpPeak).toBe(3);
+    // 12 个文件 + 1 次 429 重试 = 13 次请求，批次回调仅 1 次
+    expect(totalUploadRequests).toBe(TOTAL_FILES + 1);
+    expect(onUploadSuccess).toHaveBeenCalledTimes(1);
+  }, 15000);
 });

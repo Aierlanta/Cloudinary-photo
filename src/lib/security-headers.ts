@@ -76,6 +76,7 @@ function getCspHeaderValue(): string {
       img-src 'self' https: data: blob:${extraOrigins};
       connect-src 'self' https://api.telegram.org https://res.cloudinary.com${tgStateDomain ? ` ${tgStateDomain}` : ''}${extraOrigins};
       script-src 'self' 'unsafe-inline' 'unsafe-eval';
+      worker-src 'self' blob:;
       style-src 'self' 'unsafe-inline';
       font-src 'self' data:;
     `.replace(/\n/g, '');
