@@ -14,6 +14,7 @@ import {
   StorageError
 } from './base';
 import { buildFetchInitFor, maskTelegramBotToken } from '@/lib/telegram-proxy';
+import { primeTelegramFilePathCache } from '@/lib/telegram-image-fetch';
 import sharp from 'sharp';
 
 export interface TelegramConfig {
@@ -557,23 +558,25 @@ export class TelegramService extends ImageStorageService {
     token: string,
     document: TelegramUploadFile
   ): Promise<{ filePath?: string; thumbnailPath?: string }> {
-    const mainPromise = this.getFilePath(token, document.file_id);
+    const mainPromise = this.getFilePath(token, document.file_id).catch(error => {
+      console.warn(`[Telegram 上传] 主文件路径获取失败, 将使用代理 URL 回退: ${document.file_id}`, error);
+      return undefined;
+    });
     const thumbPromise = document.thumbnail
-      ? this.getFilePath(token, document.thumbnail.file_id)
-          .catch(error => {
-            console.warn(`[Telegram 上传] 缩略图路径获取失败: ${document.thumbnail?.file_id}`, error);
-            return undefined;
-          })
+      ? this.getFilePath(token, document.thumbnail.file_id).catch(error => {
+          console.warn(`[Telegram 上传] 缩略图路径获取失败: ${document.thumbnail?.file_id}`, error);
+          return undefined;
+        })
       : Promise.resolve<string | undefined>(undefined);
 
-    let filePath: string | undefined;
-    try {
-      filePath = await mainPromise;
-    } catch (error) {
-      console.warn(`[Telegram 上传] 主文件路径获取失败, 将使用代理 URL 回退: ${document.file_id}`, error);
-    }
+    const [filePath, thumbnailPath] = await Promise.all([mainPromise, thumbPromise]);
 
-    const thumbnailPath = await thumbPromise;
+    if (filePath) {
+      primeTelegramFilePathCache(document.file_id, token, filePath);
+    }
+    if (thumbnailPath && document.thumbnail?.file_id) {
+      primeTelegramFilePathCache(document.thumbnail.file_id, token, thumbnailPath);
+    }
 
     return { filePath, thumbnailPath };
   }

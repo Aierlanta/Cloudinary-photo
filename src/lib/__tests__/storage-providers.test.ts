@@ -15,6 +15,10 @@ import { createMultiStorageManager, resetDefaultStorageManager } from '@/lib/sto
 import { MultiStorageManager } from '@/lib/storage/manager';
 import { TgStateService } from '@/lib/storage/tgstate';
 import { TelegramService } from '@/lib/storage/telegram';
+import {
+  fetchTelegramImage,
+  resetTelegramImageFetchCachesForTests
+} from '@/lib/telegram-image-fetch';
 
 class MockStorageService extends ImageStorageService {
   uploadMock: jest.Mock;
@@ -51,6 +55,7 @@ describe('storage providers & multi-storage manager', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     resetDefaultStorageManager();
+    resetTelegramImageFetchCachesForTests();
     process.env = { ...originalEnv };
     global.fetch = originalFetch;
   });
@@ -202,5 +207,121 @@ describe('storage providers & multi-storage manager', () => {
 
     const stats = await svc.getStats();
     expect(stats.successRate).toBe(100);
+  });
+
+  it('TelegramService resolves main and thumbnail file paths in parallel and pre-warms telegram-image-fetch cache', async () => {
+    const tinyPng = await sharp({
+      create: { width: 8, height: 6, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } }
+    })
+      .png()
+      .toBuffer();
+
+    const token = '777666:parallel_prime_token_value';
+    process.env.TELEGRAM_BOT_TOKENS = token;
+
+    let mainGetFileStarted = false;
+    let thumbGetFileStarted = false;
+    let releaseMain!: () => void;
+    let releaseThumb!: () => void;
+    const mainGate = new Promise<void>((r) => {
+      releaseMain = r;
+    });
+    const thumbGate = new Promise<void>((r) => {
+      releaseThumb = r;
+    });
+
+    let getFileCallCount = 0;
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/sendDocument')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              message_id: 2,
+              document: {
+                file_id: 'MAIN_PARALLEL_FID',
+                file_unique_id: 'umain',
+                file_size: tinyPng.length,
+                thumbnail: {
+                  file_id: 'THUMB_PARALLEL_FID',
+                  file_unique_id: 'uthumb',
+                  width: 4,
+                  height: 3
+                }
+              }
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('file_id=MAIN_PARALLEL_FID')) {
+        getFileCallCount++;
+        mainGetFileStarted = true;
+        if (thumbGetFileStarted) {
+          releaseMain();
+          releaseThumb();
+        }
+        await mainGate;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              file_id: 'MAIN_PARALLEL_FID',
+              file_unique_id: 'umain',
+              file_size: tinyPng.length,
+              file_path: 'documents/parallel-main.png'
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('file_id=THUMB_PARALLEL_FID')) {
+        getFileCallCount++;
+        thumbGetFileStarted = true;
+        if (mainGetFileStarted) {
+          releaseMain();
+          releaseThumb();
+        }
+        await thumbGate;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              file_id: 'THUMB_PARALLEL_FID',
+              file_unique_id: 'uthumb',
+              file_size: 50,
+              file_path: 'thumbnails/parallel-thumb.jpg'
+            }
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.endsWith(`/file/bot${token}/documents/parallel-main.png`)) {
+        return new Response(new Uint8Array(tinyPng), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (url.endsWith(`/file/bot${token}/thumbnails/parallel-thumb.jpg`)) {
+        return new Response(new Uint8Array(tinyPng), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const svc = new TelegramService({ botTokens: [token] });
+    const file = new File([new Uint8Array(tinyPng)], 'parallel.png', { type: 'image/png' });
+    const uploadResult = await svc.uploadImage(file);
+
+    // If sequential, mainGate would never have released because thumbGetFile wouldn't start first
+    expect(mainGetFileStarted).toBe(true);
+    expect(thumbGetFileStarted).toBe(true);
+    expect(getFileCallCount).toBe(2);
+    expect(uploadResult.metadata?.telegramFilePath).toBe('documents/parallel-main.png');
+    expect(uploadResult.metadata?.telegramThumbnailPath).toBe('thumbnails/parallel-thumb.jpg');
+
+    // First view of both main and thumbnail hits primed memory cache with 0 additional getFile calls
+    const mainView = await fetchTelegramImage({ fileId: 'MAIN_PARALLEL_FID', botId: '777666' });
+    const thumbView = await fetchTelegramImage({ fileId: 'THUMB_PARALLEL_FID', botId: '777666' });
+    expect(mainView.ok).toBe(true);
+    expect(thumbView.ok).toBe(true);
+    expect(getFileCallCount).toBe(2);
   });
 });

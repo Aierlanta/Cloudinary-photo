@@ -308,6 +308,25 @@ function invalidateCachedFilePath(fileId: string): void {
   fileIdToFilePath.delete(fileId);
 }
 
+/**
+ * 预热 Telegram file_id -> (token, file_path) 内存缓存（45 分钟 LRU+TTL）
+ * 上传完成解析出 file_path 后立即写入，使首次访问/缩略图加载跳过 getFile 调用
+ */
+export function primeTelegramFilePathCache(fileId: string, token: string, filePath: string): void {
+  if (
+    typeof fileId !== 'string' ||
+    fileId.trim().length === 0 ||
+    typeof token !== 'string' ||
+    token.trim().length === 0 ||
+    typeof filePath !== 'string' ||
+    !isSafeTelegramFilePath(filePath)
+  ) {
+    return;
+  }
+  cacheFileIdToken(fileId, token);
+  cacheFilePath(fileId, filePath, token);
+}
+
 function extractBotIdFromTokenPrefix(token: string): string | null {
   const colonIdx = token.indexOf(':');
   if (colonIdx <= 0) return null;

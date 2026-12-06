@@ -3,15 +3,61 @@
  * 用于通过 file_id 获取 Telegram 图片（取图逻辑见 @/lib/telegram-image-fetch）
  */
 
+import { createHash } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { redactTelegramBotTokenInUrl } from '@/lib/telegram-proxy';
-import { fetchTelegramImageStream } from '@/lib/telegram-image-fetch';
+import { fetchTelegramImageStream, isSafeTelegramFilePath } from '@/lib/telegram-image-fetch';
 
 // 该路由依赖查询参数与外部请求，必须禁用静态优化
 export const dynamic = 'force-dynamic';
 // 禁止 Next.js 对外部 fetch 做增量缓存
 export const fetchCache = 'force-no-store';
 export const revalidate = 0;
+
+const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+const SAFE_ETAG_FILE_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
+
+function buildTelegramImageETag(fileId?: string | null, filePath?: string | null): string | null {
+  if (fileId) {
+    if (SAFE_ETAG_FILE_ID_REGEX.test(fileId)) {
+      return `"tg-${fileId}"`;
+    }
+    const hash = createHash('sha256').update(fileId).digest('hex').slice(0, 32);
+    return `"tg-${hash}"`;
+  }
+  if (filePath) {
+    const hash = createHash('sha256').update(filePath).digest('hex').slice(0, 32);
+    return `W/"tg-path-${hash}"`;
+  }
+  return null;
+}
+
+function normalizeWeakETag(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function isIfNoneMatchHit(ifNoneMatch: string | null, etag: string | null): boolean {
+  if (!ifNoneMatch || !etag) return false;
+  const target = normalizeWeakETag(etag);
+  for (const raw of ifNoneMatch.split(',')) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed === '*') return true;
+    if (normalizeWeakETag(trimmed) === target) return true;
+  }
+  return false;
+}
+
+function buildNotModifiedHeaders(etag: string): HeadersInit {
+  return {
+    'Cache-Control': IMMUTABLE_CACHE_CONTROL,
+    'CDN-Cache-Control': IMMUTABLE_CACHE_CONTROL,
+    'Cloudflare-CDN-Cache-Control': IMMUTABLE_CACHE_CONTROL,
+    ETag: etag,
+    'X-Content-Type-Options': 'nosniff',
+  };
+}
 
 /**
  * 从 file_path 或 Content-Type 推断文件扩展名
@@ -122,7 +168,8 @@ function buildImageHeaders(
   contentType: string,
   filePath?: string | null,
   fileId?: string | null,
-  contentLength?: number
+  contentLength?: number,
+  etag?: string | null
 ): HeadersInit {
   const ext = getFileExtension(filePath, contentType);
   const normalizedContentType = normalizeImageContentType(contentType, ext);
@@ -141,13 +188,90 @@ function buildImageHeaders(
   const headers: Record<string, string> = {
     'Content-Type': normalizedContentType,
     'Content-Disposition': buildInlineContentDisposition(filenameWithExt),
-    'Cache-Control': 'public, max-age=31536000, immutable',
+    'Cache-Control': IMMUTABLE_CACHE_CONTROL,
+    'CDN-Cache-Control': IMMUTABLE_CACHE_CONTROL,
+    'Cloudflare-CDN-Cache-Control': IMMUTABLE_CACHE_CONTROL,
     'X-Content-Type-Options': 'nosniff',
   };
+  if (etag) {
+    headers['ETag'] = etag;
+  }
   if (typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength > 0) {
     headers['Content-Length'] = String(contentLength);
   }
   return headers;
+}
+
+async function handleTelegramImageRequest(
+  request: NextRequest,
+  method: 'GET' | 'HEAD'
+): Promise<NextResponse> {
+  try {
+    const searchParams = request.nextUrl.searchParams;
+    const fileId = searchParams.get('file_id');
+    const botId = searchParams.get('bot_id');
+    const filePath = searchParams.get('file_path');
+
+    if (!fileId && !filePath) {
+      return method === 'HEAD'
+        ? new NextResponse(null, { status: 400 })
+        : NextResponse.json({ error: 'Missing file_id or file_path parameter' }, { status: 400 });
+    }
+
+    if (filePath && !isSafeTelegramFilePath(filePath)) {
+      return method === 'HEAD'
+        ? new NextResponse(null, { status: 400 })
+        : NextResponse.json({ error: 'Invalid file_path parameter' }, { status: 400 });
+    }
+
+    const etag = buildTelegramImageETag(fileId, filePath);
+    const ifNoneMatch = request.headers?.get?.('if-none-match') ?? null;
+    if (etag && isIfNoneMatchHit(ifNoneMatch, etag)) {
+      return new NextResponse(null, {
+        status: 304,
+        headers: buildNotModifiedHeaders(etag),
+      });
+    }
+
+    const result = await fetchTelegramImageStream({
+      fileId,
+      botId, // 可选：用于精确选择 token
+      filePath // 可选：直接传入 file_path 以跳过 getFile
+    });
+
+    if (!result.ok) {
+      return method === 'HEAD'
+        ? new NextResponse(null, { status: result.status })
+        : NextResponse.json(result.body, { status: result.status });
+    }
+
+    const headers = buildImageHeaders(
+      result.contentType,
+      result.filePath,
+      fileId,
+      result.contentLength,
+      etag
+    );
+
+    if (method === 'HEAD') {
+      await result.stream.cancel().catch(() => {});
+      return new NextResponse(null, { status: 200, headers });
+    }
+
+    return new NextResponse(result.stream, {
+      status: 200,
+      headers,
+    });
+  } catch (error) {
+    const safeError = redactTelegramBotTokenInUrl(error instanceof Error ? error.message : String(error));
+    console.error('[Telegram Image Proxy] Error:', safeError);
+    return method === 'HEAD'
+      ? new NextResponse(null, { status: 500 })
+      : NextResponse.json(
+          { error: 'Internal server error' },
+          { status: 500 }
+        );
+  }
 }
 
 /**
@@ -156,29 +280,13 @@ function buildImageHeaders(
  * 也支持只传 file_path（用于兼容没有存储 file_id 的旧图片）
  */
 export async function GET(request: NextRequest) {
-  try {
-    const searchParams = request.nextUrl.searchParams;
-    const fileId = searchParams.get('file_id');
-    const result = await fetchTelegramImageStream({
-      fileId,
-      botId: searchParams.get('bot_id'), // 可选：用于精确选择 token
-      filePath: searchParams.get('file_path') // 可选：直接传入 file_path 以跳过 getFile
-    });
+  return handleTelegramImageRequest(request, 'GET');
+}
 
-    if (!result.ok) {
-      return NextResponse.json(result.body, { status: result.status });
-    }
-
-    return new NextResponse(result.stream, {
-      status: 200,
-      headers: buildImageHeaders(result.contentType, result.filePath, fileId, result.contentLength),
-    });
-  } catch (error) {
-    const safeError = redactTelegramBotTokenInUrl(error instanceof Error ? error.message : String(error));
-    console.error('[Telegram Image Proxy] Error:', safeError);
-    return NextResponse.json(
-      { error: 'Internal server error' },
-      { status: 500 }
-    );
-  }
+/**
+ * HEAD /api/telegram/image?file_id=xxx
+ * 返回完整缓存/ETag/MIME 头信息，支持 If-None-Match 304 且不返回响应体
+ */
+export async function HEAD(request: NextRequest) {
+  return handleTelegramImageRequest(request, 'HEAD');
 }

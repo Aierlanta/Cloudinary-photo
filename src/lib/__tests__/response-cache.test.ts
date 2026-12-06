@@ -1,9 +1,17 @@
 import {
+  DEFAULT_FINAL_RESPONSE_CACHE_MAX_BYTES,
+  DEFAULT_RANDOM_PREFETCH_MAX_BYTES,
+  DEFAULT_RANDOM_PREFETCH_PER_KEY,
   FinalResponseCache,
+  RESPONSE_FINAL_CACHE_MAX_BYTES,
+  RESPONSE_RANDOM_PREFETCH_MAX_BYTES,
+  RESPONSE_RANDOM_PREFETCH_PER_KEY,
   RandomPrefetchQueueCache,
   buildRandomPrefetchCacheKey,
+  finalResponseCache,
   getRandomPrefetchTtlMs,
-  getRollingTimeBucketMs
+  getRollingTimeBucketMs,
+  randomPrefetchCache
 } from '@/lib/response-cache';
 import type { TimeWeightingOptions } from '@/lib/selection-params';
 
@@ -203,5 +211,57 @@ describe('response-cache', () => {
     expect(cache.get('a', 102)).toBeUndefined();
     expect(cache.get('b', 102)).toBeTruthy();
     expect(cache.stats(102).bytes).toBe(4);
+  });
+
+  it('低内存默认预算与预取深度配置符合预期 (24MB / perKey=4 / 24MB)', () => {
+    expect(DEFAULT_RANDOM_PREFETCH_MAX_BYTES).toBe(24 * 1024 * 1024);
+    expect(DEFAULT_RANDOM_PREFETCH_PER_KEY).toBe(4);
+    expect(DEFAULT_FINAL_RESPONSE_CACHE_MAX_BYTES).toBe(24 * 1024 * 1024);
+
+    expect(RESPONSE_RANDOM_PREFETCH_MAX_BYTES).toBe(24 * 1024 * 1024);
+    expect(RESPONSE_RANDOM_PREFETCH_PER_KEY).toBe(4);
+    expect(RESPONSE_FINAL_CACHE_MAX_BYTES).toBe(24 * 1024 * 1024);
+
+    expect(randomPrefetchCache.getPerKey()).toBe(4);
+    expect(randomPrefetchCache.stats().maxBytes).toBe(24 * 1024 * 1024);
+    expect(finalResponseCache.stats().maxBytes).toBe(24 * 1024 * 1024);
+  });
+
+  it('支持通过环境变量覆盖 RANDOM_PREFETCH_* 与 FINAL_RESPONSE_CACHE_MAX_BYTES', () => {
+    const savedEnv = { ...process.env };
+    try {
+      delete process.env.RESPONSE_RANDOM_PREFETCH_MAX_BYTES;
+      delete process.env.RESPONSE_RANDOM_PREFETCH_PER_KEY;
+      delete process.env.RESPONSE_FINAL_CACHE_MAX_BYTES;
+      process.env.RANDOM_PREFETCH_MAX_BYTES = String(16 * 1024 * 1024);
+      process.env.RANDOM_PREFETCH_PER_KEY = '6';
+      process.env.FINAL_RESPONSE_CACHE_MAX_BYTES = String(32 * 1024 * 1024);
+
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const mod = require('@/lib/response-cache');
+        expect(mod.RESPONSE_RANDOM_PREFETCH_MAX_BYTES).toBe(16 * 1024 * 1024);
+        expect(mod.RESPONSE_RANDOM_PREFETCH_PER_KEY).toBe(6);
+        expect(mod.RESPONSE_FINAL_CACHE_MAX_BYTES).toBe(32 * 1024 * 1024);
+        expect(mod.randomPrefetchCache.getPerKey()).toBe(6);
+        expect(mod.randomPrefetchCache.stats().maxBytes).toBe(16 * 1024 * 1024);
+        expect(mod.finalResponseCache.stats().maxBytes).toBe(32 * 1024 * 1024);
+      });
+
+      // RESPONSE_* 兼容环境变量也生效且优先
+      process.env.RESPONSE_RANDOM_PREFETCH_MAX_BYTES = String(12 * 1024 * 1024);
+      process.env.RESPONSE_RANDOM_PREFETCH_PER_KEY = '3';
+      process.env.RESPONSE_FINAL_CACHE_MAX_BYTES = String(20 * 1024 * 1024);
+
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const mod = require('@/lib/response-cache');
+        expect(mod.RESPONSE_RANDOM_PREFETCH_MAX_BYTES).toBe(12 * 1024 * 1024);
+        expect(mod.RESPONSE_RANDOM_PREFETCH_PER_KEY).toBe(3);
+        expect(mod.RESPONSE_FINAL_CACHE_MAX_BYTES).toBe(20 * 1024 * 1024);
+      });
+    } finally {
+      process.env = savedEnv;
+    }
   });
 });

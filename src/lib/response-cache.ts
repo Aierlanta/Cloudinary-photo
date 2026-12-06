@@ -48,6 +48,10 @@ function firstDefined(...values: Array<string | undefined>): string | undefined 
   return values.find((value) => typeof value !== 'undefined' && value !== '');
 }
 
+export const DEFAULT_RANDOM_PREFETCH_PER_KEY = 4;
+export const DEFAULT_RANDOM_PREFETCH_MAX_BYTES = 24 * 1024 * 1024;
+export const DEFAULT_FINAL_RESPONSE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+
 export const RESPONSE_RANDOM_PREFETCH_TTL_MS = parsePositiveIntegerEnv(
   firstDefined(process.env.RESPONSE_RANDOM_PREFETCH_TTL_MS, process.env.RESPONSE_PREFETCH_TTL_MS),
   1_200_000
@@ -57,15 +61,15 @@ export const RESPONSE_RANDOM_PREFETCH_MAX_KEYS = parsePositiveIntegerEnv(
   128
 );
 export const RESPONSE_RANDOM_PREFETCH_PER_KEY = parsePositiveIntegerEnv(
-  process.env.RESPONSE_RANDOM_PREFETCH_PER_KEY,
-  2
+  firstDefined(process.env.RESPONSE_RANDOM_PREFETCH_PER_KEY, process.env.RANDOM_PREFETCH_PER_KEY),
+  DEFAULT_RANDOM_PREFETCH_PER_KEY
 );
 export const RESPONSE_RANDOM_PREFETCH_MAX_BYTES = parsePositiveIntegerEnv(
-  process.env.RESPONSE_RANDOM_PREFETCH_MAX_BYTES,
-  64 * 1024 * 1024
+  firstDefined(process.env.RESPONSE_RANDOM_PREFETCH_MAX_BYTES, process.env.RANDOM_PREFETCH_MAX_BYTES),
+  DEFAULT_RANDOM_PREFETCH_MAX_BYTES
 );
 export const RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES = parsePositiveIntegerEnv(
-  process.env.RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES,
+  firstDefined(process.env.RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES, process.env.RANDOM_PREFETCH_MAX_ENTRY_BYTES),
   10 * 1024 * 1024
 );
 
@@ -76,8 +80,8 @@ export const RESPONSE_FINAL_CACHE_TTL_MS = parsePositiveIntegerEnv(
   1_200_000
 );
 export const RESPONSE_FINAL_CACHE_MAX_BYTES = parsePositiveIntegerEnv(
-  process.env.RESPONSE_FINAL_CACHE_MAX_BYTES,
-  134_217_728
+  firstDefined(process.env.RESPONSE_FINAL_CACHE_MAX_BYTES, process.env.FINAL_RESPONSE_CACHE_MAX_BYTES),
+  DEFAULT_FINAL_RESPONSE_CACHE_MAX_BYTES
 );
 export const RESPONSE_FINAL_CACHE_MAX_KEYS = parsePositiveIntegerEnv(
   process.env.RESPONSE_FINAL_CACHE_MAX_KEYS,
@@ -241,15 +245,15 @@ export class RandomPrefetchQueueCache {
 
   constructor(
     options: {
-      perKey: number;
-      maxKeys: number;
+      perKey?: number;
+      maxKeys?: number;
       maxBytes?: number;
       maxEntryBytes?: number;
-    }
+    } = {}
   ) {
     this.options = {
-      perKey: options.perKey,
-      maxKeys: options.maxKeys,
+      perKey: options.perKey ?? RESPONSE_RANDOM_PREFETCH_PER_KEY,
+      maxKeys: options.maxKeys ?? RESPONSE_RANDOM_PREFETCH_MAX_KEYS,
       maxBytes: options.maxBytes ?? RESPONSE_RANDOM_PREFETCH_MAX_BYTES,
       maxEntryBytes: options.maxEntryBytes ?? RESPONSE_RANDOM_PREFETCH_MAX_ENTRY_BYTES
     };

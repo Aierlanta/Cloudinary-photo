@@ -7,6 +7,7 @@ import {
   fetchTelegramImageStream,
   isSafeTelegramFilePath,
   parseTelegramProxyUrl,
+  primeTelegramFilePathCache,
   resetTelegramImageFetchCachesForTests,
   toZeroCopyUint8Array
 } from '@/lib/telegram-image-fetch';
@@ -243,5 +244,60 @@ describe('telegram-image-fetch', () => {
     expect(view.buffer).toBe(buf.buffer);
     expect(view.byteOffset).toBe(buf.byteOffset);
     expect(view.byteLength).toBe(buf.byteLength);
+  });
+
+  it('primeTelegramFilePathCache pre-warms file_path and token caches for 0 getFile calls on first view', async () => {
+    let getFileCalls = 0;
+    let downloadCalls = 0;
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/getFile')) {
+        getFileCalls++;
+        return jsonResponse({ ok: false, description: 'Should not call getFile' }, 500);
+      }
+      if (url.endsWith('/file/bot222:bbb/documents/primed.png')) {
+        downloadCalls++;
+        return new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    primeTelegramFilePathCache('FID-PRIMED', '222:bbb', 'documents/primed.png');
+
+    const result = await fetchTelegramImage({ fileId: 'FID-PRIMED', botId: '222' });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.filePath).toBe('documents/primed.png');
+      expect(result.contentType).toBe('image/png');
+    }
+    expect(getFileCalls).toBe(0);
+    expect(downloadCalls).toBe(1);
+  });
+
+  it('primeTelegramFilePathCache ignores empty or unsafe file_path inputs', async () => {
+    let getFileCalls = 0;
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/bot222:bbb/getFile')) {
+        getFileCalls++;
+        return jsonResponse({
+          ok: true,
+          result: { file_id: 'FID-SAFE', file_unique_id: 'u', file_size: 12, file_path: 'documents/real.png' }
+        });
+      }
+      if (url.endsWith('/file/bot222:bbb/documents/real.png')) {
+        return new Response(PNG_BYTES, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    primeTelegramFilePathCache('', '222:bbb', 'documents/x.png');
+    primeTelegramFilePathCache('FID-SAFE', '', 'documents/x.png');
+    primeTelegramFilePathCache('FID-SAFE', '222:bbb', '../traversal.png');
+    primeTelegramFilePathCache('FID-SAFE', '222:bbb', '/leading/slash.png');
+
+    const result = await fetchTelegramImage({ fileId: 'FID-SAFE', botId: '222' });
+    expect(result.ok).toBe(true);
+    expect(getFileCalls).toBe(1);
   });
 });
