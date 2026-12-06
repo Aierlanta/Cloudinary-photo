@@ -7,6 +7,8 @@ import { prisma } from './prisma';
 
 const IP_CACHE_TTL_MS = 20_000;
 const MAX_IP_CACHE_ENTRIES = 5_000;
+const IP_SNAPSHOT_TTL_MS = 30_000;
+const IP_SNAPSHOT_ERROR_BACKOFF_MS = 5_000;
 
 interface BannedIPCacheEntry {
   banned: boolean;
@@ -15,14 +17,42 @@ interface BannedIPCacheEntry {
 }
 
 type IPRateLimitRecord = Awaited<ReturnType<typeof prisma.iPRateLimit.findUnique>>;
+type NonNullIPRateLimitRecord = NonNullable<IPRateLimitRecord>;
+type SnapshotLoadStatus = 'loaded' | 'fallback' | 'error';
 
 interface RateLimitCacheEntry {
   value: IPRateLimitRecord;
   cachedUntil: number;
 }
 
+// Per-IP 回退缓存（仅在极简测试 mock 未实现 findMany 时启用）
 const bannedIPCache = new Map<string, BannedIPCacheEntry>();
 const rateLimitCache = new Map<string, RateLimitCacheEntry>();
+
+// 全表内存快照（热路径 0 DB 查询，TTL 30s + SWR + 写穿透 + 错误退避）
+let bannedIPSnapshot = new Map<string, number | null>();
+let bannedIPSnapshotLoaded = false;
+let bannedIPSnapshotExpiresAt = 0;
+let bannedIPSnapshotNextRetryAt = 0;
+let bannedIPSnapshotInflight: Promise<SnapshotLoadStatus> | null = null;
+let bannedIPSnapshotEpoch = 0;
+let bannedIPMutationVersion = 0;
+
+let rateLimitSnapshot = new Map<string, NonNullIPRateLimitRecord>();
+let rateLimitSnapshotLoaded = false;
+let rateLimitSnapshotExpiresAt = 0;
+let rateLimitSnapshotNextRetryAt = 0;
+let rateLimitSnapshotInflight: Promise<SnapshotLoadStatus> | null = null;
+let rateLimitSnapshotEpoch = 0;
+let rateLimitMutationVersion = 0;
+
+function parseExpiresAtMs(expiresAt: Date | string | null | undefined): number | null {
+  if (!expiresAt) {
+    return null;
+  }
+  const ms = expiresAt instanceof Date ? expiresAt.getTime() : new Date(expiresAt).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
 
 function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
   if (cache.has(key)) {
@@ -42,27 +72,188 @@ function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void 
 export function clearIPManagementCache(): void {
   bannedIPCache.clear();
   rateLimitCache.clear();
+
+  bannedIPSnapshot = new Map<string, number | null>();
+  bannedIPSnapshotLoaded = false;
+  bannedIPSnapshotExpiresAt = 0;
+  bannedIPSnapshotNextRetryAt = 0;
+  bannedIPSnapshotInflight = null;
+  bannedIPSnapshotEpoch += 1;
+  bannedIPMutationVersion += 1;
+
+  rateLimitSnapshot = new Map<string, NonNullIPRateLimitRecord>();
+  rateLimitSnapshotLoaded = false;
+  rateLimitSnapshotExpiresAt = 0;
+  rateLimitSnapshotNextRetryAt = 0;
+  rateLimitSnapshotInflight = null;
+  rateLimitSnapshotEpoch += 1;
+  rateLimitMutationVersion += 1;
 }
 
-/**
- * 同步读取已缓存的 IP 速率限制配置（不触发数据库查询）
- */
-export function getCachedIPRateLimit(ip: string): IPRateLimitRecord | undefined {
-  const cached = rateLimitCache.get(ip);
-  if (!cached) {
-    return undefined;
+function refreshBannedIPSnapshot(): Promise<SnapshotLoadStatus> {
+  if (bannedIPSnapshotInflight) {
+    return bannedIPSnapshotInflight;
   }
-  if (Date.now() > cached.cachedUntil) {
-    rateLimitCache.delete(ip);
-    return undefined;
+
+  if (typeof prisma.bannedIP?.findMany !== 'function') {
+    return Promise.resolve('fallback');
   }
-  return cached.value;
+
+  const startEpoch = bannedIPSnapshotEpoch;
+  const startMutationVersion = bannedIPMutationVersion;
+
+  let task: Promise<SnapshotLoadStatus>;
+  task = (async () => {
+    try {
+      const rows = await prisma.bannedIP.findMany({
+        select: {
+          ip: true,
+          expiresAt: true,
+        },
+      });
+
+      if (!Array.isArray(rows)) {
+        return 'fallback';
+      }
+
+      if (startEpoch !== bannedIPSnapshotEpoch) {
+        return 'fallback';
+      }
+
+      if (startMutationVersion !== bannedIPMutationVersion) {
+        if (bannedIPSnapshotLoaded) {
+          // 刷新期间发生了写穿透变更：保留更新后的内存态，标记立即过期供下次刷新对齐
+          bannedIPSnapshotExpiresAt = 0;
+          return 'loaded';
+        }
+        return 'fallback';
+      }
+
+      const now = Date.now();
+      const nextSnapshot = new Map<string, number | null>();
+      for (const row of rows) {
+        if (!row || typeof row.ip !== 'string') {
+          continue;
+        }
+        const expiresAtMs = parseExpiresAtMs(row.expiresAt);
+        if (expiresAtMs !== null && now > expiresAtMs) {
+          continue;
+        }
+        nextSnapshot.set(row.ip, expiresAtMs);
+      }
+
+      bannedIPSnapshot = nextSnapshot;
+      bannedIPSnapshotLoaded = true;
+      bannedIPSnapshotExpiresAt = now + IP_SNAPSHOT_TTL_MS;
+      bannedIPSnapshotNextRetryAt = 0;
+      return 'loaded';
+    } catch (error) {
+      console.error('Failed to refresh banned IP snapshot:', error);
+      if (startEpoch === bannedIPSnapshotEpoch) {
+        bannedIPSnapshotNextRetryAt = Date.now() + IP_SNAPSHOT_ERROR_BACKOFF_MS;
+      }
+      return 'error';
+    }
+  })().finally(() => {
+    if (bannedIPSnapshotInflight === task) {
+      bannedIPSnapshotInflight = null;
+    }
+  });
+
+  bannedIPSnapshotInflight = task;
+  return task;
 }
 
-/**
- * 检查IP是否被封禁
- */
-export async function isIPBanned(ip: string): Promise<boolean> {
+function refreshRateLimitSnapshot(): Promise<SnapshotLoadStatus> {
+  if (rateLimitSnapshotInflight) {
+    return rateLimitSnapshotInflight;
+  }
+
+  if (typeof prisma.iPRateLimit?.findMany !== 'function') {
+    return Promise.resolve('fallback');
+  }
+
+  const startEpoch = rateLimitSnapshotEpoch;
+  const startMutationVersion = rateLimitMutationVersion;
+
+  let task: Promise<SnapshotLoadStatus>;
+  task = (async () => {
+    try {
+      const rows = await prisma.iPRateLimit.findMany();
+
+      if (!Array.isArray(rows)) {
+        return 'fallback';
+      }
+
+      if (startEpoch !== rateLimitSnapshotEpoch) {
+        return 'fallback';
+      }
+
+      if (startMutationVersion !== rateLimitMutationVersion) {
+        if (rateLimitSnapshotLoaded) {
+          rateLimitSnapshotExpiresAt = 0;
+          return 'loaded';
+        }
+        return 'fallback';
+      }
+
+      const nextSnapshot = new Map<string, NonNullIPRateLimitRecord>();
+      for (const row of rows) {
+        if (!row || typeof row.ip !== 'string') {
+          continue;
+        }
+        nextSnapshot.set(row.ip, row as NonNullIPRateLimitRecord);
+      }
+
+      rateLimitSnapshot = nextSnapshot;
+      rateLimitSnapshotLoaded = true;
+      rateLimitSnapshotExpiresAt = Date.now() + IP_SNAPSHOT_TTL_MS;
+      rateLimitSnapshotNextRetryAt = 0;
+      return 'loaded';
+    } catch (error) {
+      console.error('Failed to refresh IP rate limit snapshot:', error);
+      if (startEpoch === rateLimitSnapshotEpoch) {
+        rateLimitSnapshotNextRetryAt = Date.now() + IP_SNAPSHOT_ERROR_BACKOFF_MS;
+      }
+      return 'error';
+    }
+  })().finally(() => {
+    if (rateLimitSnapshotInflight === task) {
+      rateLimitSnapshotInflight = null;
+    }
+  });
+
+  rateLimitSnapshotInflight = task;
+  return task;
+}
+
+function lookupBannedIPFromSnapshot(ip: string, now: number): boolean {
+  if (!bannedIPSnapshot.has(ip)) {
+    return false;
+  }
+  const expiresAtMs = bannedIPSnapshot.get(ip) ?? null;
+  if (expiresAtMs === null || now <= expiresAtMs) {
+    return true;
+  }
+
+  // 快照中该封禁已过期：立即从内存移除并异步清理 DB，避免阻塞热路径
+  bannedIPSnapshot.delete(ip);
+  if (typeof prisma.bannedIP?.deleteMany === 'function') {
+    void Promise.resolve(
+      prisma.bannedIP.deleteMany({
+        where: {
+          ip,
+          expiresAt: {
+            lt: new Date(now),
+          },
+        },
+      })
+    ).catch(() => {});
+  }
+  return false;
+}
+
+async function isIPBannedPerIPFallback(ip: string): Promise<boolean> {
   const now = Date.now();
   const cached = bannedIPCache.get(ip);
   if (cached && now <= cached.cachedUntil) {
@@ -131,6 +322,79 @@ export async function isIPBanned(ip: string): Promise<boolean> {
   }
 }
 
+async function getIPRateLimitPerIPFallback(ip: string): Promise<IPRateLimitRecord> {
+  const now = Date.now();
+  const cached = rateLimitCache.get(ip);
+  if (cached && now <= cached.cachedUntil) {
+    return cached.value;
+  }
+
+  try {
+    const rateLimit = await prisma.iPRateLimit.findUnique({
+      where: { ip },
+    });
+    setBoundedCache(rateLimitCache, ip, {
+      value: rateLimit,
+      cachedUntil: now + IP_CACHE_TTL_MS,
+    });
+    return rateLimit;
+  } catch (error) {
+    console.error('Failed to get IP rate limit:', error);
+    return null;
+  }
+}
+
+/**
+ * 同步读取已缓存的 IP 速率限制配置（不触发数据库查询）
+ */
+export function getCachedIPRateLimit(ip: string): IPRateLimitRecord | undefined {
+  if (rateLimitSnapshotLoaded) {
+    return rateLimitSnapshot.get(ip) ?? null;
+  }
+
+  const cached = rateLimitCache.get(ip);
+  if (!cached) {
+    return undefined;
+  }
+  if (Date.now() > cached.cachedUntil) {
+    rateLimitCache.delete(ip);
+    return undefined;
+  }
+  return cached.value;
+}
+
+/**
+ * 检查IP是否被封禁
+ */
+export async function isIPBanned(ip: string): Promise<boolean> {
+  const now = Date.now();
+
+  if (bannedIPSnapshotLoaded) {
+    if (now > bannedIPSnapshotExpiresAt && now >= bannedIPSnapshotNextRetryAt && !bannedIPSnapshotInflight) {
+      void refreshBannedIPSnapshot();
+    }
+    return lookupBannedIPFromSnapshot(ip, now);
+  }
+
+  if (typeof prisma.bannedIP?.findMany !== 'function') {
+    return isIPBannedPerIPFallback(ip);
+  }
+
+  if (now < bannedIPSnapshotNextRetryAt) {
+    // TiDB 冷唤醒/不可用退避期内 fail-open，避免雪崩重试
+    return false;
+  }
+
+  const status = await refreshBannedIPSnapshot();
+  if (status === 'loaded') {
+    return lookupBannedIPFromSnapshot(ip, Date.now());
+  }
+  if (status === 'fallback') {
+    return isIPBannedPerIPFallback(ip);
+  }
+  return false;
+}
+
 /**
  * 封禁IP
  */
@@ -141,7 +405,7 @@ export async function banIP(
   expiresAt?: Date
 ): Promise<void> {
   try {
-    await prisma.bannedIP.upsert({
+    const upserted = await prisma.bannedIP.upsert({
       where: { ip },
       update: {
         reason,
@@ -157,6 +421,20 @@ export async function banIP(
       },
     });
     bannedIPCache.delete(ip);
+    bannedIPMutationVersion += 1;
+
+    if (bannedIPSnapshotLoaded) {
+      const resolvedExpiresAt =
+        upserted && typeof upserted === 'object' && 'expiresAt' in upserted
+          ? (upserted as { expiresAt?: Date | string | null }).expiresAt
+          : expiresAt;
+      const expiresAtMs = parseExpiresAtMs(resolvedExpiresAt);
+      if (expiresAtMs !== null && Date.now() > expiresAtMs) {
+        bannedIPSnapshot.delete(ip);
+      } else {
+        bannedIPSnapshot.set(ip, expiresAtMs);
+      }
+    }
   } catch (error) {
     console.error('Failed to ban IP:', error);
     throw error;
@@ -172,6 +450,10 @@ export async function unbanIP(ip: string): Promise<void> {
       where: { ip },
     });
     bannedIPCache.delete(ip);
+    bannedIPMutationVersion += 1;
+    if (bannedIPSnapshotLoaded) {
+      bannedIPSnapshot.delete(ip);
+    }
   } catch (error) {
     console.error('Failed to unban IP:', error);
     throw error;
@@ -211,7 +493,7 @@ export async function setIPRateLimit(
   maxTotal?: number
 ): Promise<void> {
   try {
-    await prisma.iPRateLimit.upsert({
+    const upserted = await prisma.iPRateLimit.upsert({
       where: { ip },
       update: {
         maxRequests,
@@ -226,6 +508,25 @@ export async function setIPRateLimit(
       },
     });
     rateLimitCache.delete(ip);
+    rateLimitMutationVersion += 1;
+
+    if (rateLimitSnapshotLoaded) {
+      const existing = rateLimitSnapshot.get(ip);
+      const nowDate = new Date();
+      const nextRecord: NonNullIPRateLimitRecord =
+        upserted && typeof upserted === 'object' && 'maxRequests' in upserted
+          ? (upserted as NonNullIPRateLimitRecord)
+          : ({
+              id: existing?.id ?? ip,
+              ip,
+              maxRequests,
+              windowMs,
+              maxTotal: maxTotal ?? null,
+              createdAt: existing?.createdAt ?? nowDate,
+              updatedAt: nowDate,
+            } as NonNullIPRateLimitRecord);
+      rateLimitSnapshot.set(ip, nextRecord);
+    }
   } catch (error) {
     console.error('Failed to set IP rate limit:', error);
     throw error;
@@ -237,24 +538,30 @@ export async function setIPRateLimit(
  */
 export async function getIPRateLimit(ip: string) {
   const now = Date.now();
-  const cached = rateLimitCache.get(ip);
-  if (cached && now <= cached.cachedUntil) {
-    return cached.value;
+
+  if (rateLimitSnapshotLoaded) {
+    if (now > rateLimitSnapshotExpiresAt && now >= rateLimitSnapshotNextRetryAt && !rateLimitSnapshotInflight) {
+      void refreshRateLimitSnapshot();
+    }
+    return rateLimitSnapshot.get(ip) ?? null;
   }
 
-  try {
-    const rateLimit = await prisma.iPRateLimit.findUnique({
-      where: { ip },
-    });
-    setBoundedCache(rateLimitCache, ip, {
-      value: rateLimit,
-      cachedUntil: now + IP_CACHE_TTL_MS,
-    });
-    return rateLimit;
-  } catch (error) {
-    console.error('Failed to get IP rate limit:', error);
+  if (typeof prisma.iPRateLimit?.findMany !== 'function') {
+    return getIPRateLimitPerIPFallback(ip);
+  }
+
+  if (now < rateLimitSnapshotNextRetryAt) {
     return null;
   }
+
+  const status = await refreshRateLimitSnapshot();
+  if (status === 'loaded') {
+    return rateLimitSnapshot.get(ip) ?? null;
+  }
+  if (status === 'fallback') {
+    return getIPRateLimitPerIPFallback(ip);
+  }
+  return null;
 }
 
 /**
@@ -266,6 +573,10 @@ export async function removeIPRateLimit(ip: string): Promise<void> {
       where: { ip },
     });
     rateLimitCache.delete(ip);
+    rateLimitMutationVersion += 1;
+    if (rateLimitSnapshotLoaded) {
+      rateLimitSnapshot.delete(ip);
+    }
   } catch (error) {
     console.error('Failed to remove IP rate limit:', error);
     throw error;
@@ -401,15 +712,30 @@ export async function banMultipleIPs(
  */
 export async function cleanupExpiredBans(): Promise<number> {
   try {
+    const now = Date.now();
     const result = await prisma.bannedIP.deleteMany({
       where: {
         expiresAt: {
-          lt: new Date(),
+          lt: new Date(now),
         },
       },
     });
     if (result.count > 0) {
       bannedIPCache.clear();
+      bannedIPMutationVersion += 1;
+    }
+
+    if (bannedIPSnapshotLoaded) {
+      let pruned = false;
+      for (const [ip, expiresAtMs] of bannedIPSnapshot.entries()) {
+        if (expiresAtMs !== null && now > expiresAtMs) {
+          bannedIPSnapshot.delete(ip);
+          pruned = true;
+        }
+      }
+      if (pruned && result.count === 0) {
+        bannedIPMutationVersion += 1;
+      }
     }
 
     return result.count;

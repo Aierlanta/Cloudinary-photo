@@ -368,6 +368,21 @@ describe('DatabaseService', () => {
       expect(result).toBeNull();
     });
 
+    describe('随机选择回退路径（IMAGE_CATALOG_MAX_ENTRIES=0）', () => {
+      const prevCatalogMax = process.env.IMAGE_CATALOG_MAX_ENTRIES;
+
+      beforeEach(() => {
+        process.env.IMAGE_CATALOG_MAX_ENTRIES = '0';
+      });
+
+      afterEach(() => {
+        if (prevCatalogMax === undefined) {
+          delete process.env.IMAGE_CATALOG_MAX_ENTRIES;
+        } else {
+          process.env.IMAGE_CATALOG_MAX_ENTRIES = prevCatalogMax;
+        }
+      });
+
     it('应该按时间窗口权重选择窗口内图片（候选ID池 + PK回表）', async () => {
       const start = new Date('2026-05-01T00:00:00.000Z');
       const end = new Date('2026-05-31T23:59:59.000Z');
@@ -768,6 +783,483 @@ describe('DatabaseService', () => {
       });
 
       randomSpy.mockRestore();
+    });
+    });
+
+    describe('紧凑内存图片目录（Image Catalog - Phase 4A）', () => {
+      const prevCatalogMax = process.env.IMAGE_CATALOG_MAX_ENTRIES;
+
+      beforeEach(() => {
+        delete process.env.IMAGE_CATALOG_MAX_ENTRIES;
+      });
+
+      afterEach(() => {
+        jest.restoreAllMocks();
+        if (prevCatalogMax === undefined) {
+          delete process.env.IMAGE_CATALOG_MAX_ENTRIES;
+        } else {
+          process.env.IMAGE_CATALOG_MAX_ENTRIES = prevCatalogMax;
+        }
+      });
+
+      function createCatalogRow(overrides: Record<string, any> = {}) {
+        return {
+          id: 'img_cat_1',
+          url: 'https://example.com/cat1.jpg',
+          publicId: 'cat1',
+          orientation: 'landscape',
+          groupId: 'grp_a',
+          uploadedAt: new Date('2026-05-15T00:00:00.000Z'),
+          primaryProvider: 'cloudinary',
+          ownerNodeId: 'nodeA',
+          telegramFileId: null,
+          telegramFilePath: null,
+          telegramBotToken: null,
+          storageMetadata: null,
+          ...overrides
+        };
+      }
+
+      it('冷启动并发去重 1 次查库，预热后 selectRandomImages/getRandomImages 实现 0 DB 查询并保留完整热路径字段', async () => {
+        const tgRow = createCatalogRow({
+          id: 'img_tg_1',
+          url: '/api/telegram/image?file_id=AgAC123',
+          publicId: 'tg_1',
+          orientation: 'portrait',
+          groupId: 'grp_tg',
+          primaryProvider: 'telegram',
+          ownerNodeId: 'nodeB',
+          telegramFileId: 'AgAC123',
+          telegramFilePath: 'photos/file_1.jpg',
+          telegramBotToken: '123456:ABC',
+          storageMetadata: JSON.stringify({ telegramBotId: '123456' })
+        });
+        const cloudRow = createCatalogRow({
+          id: 'img_cloud_1',
+          url: 'https://res.cloudinary.com/demo/image/upload/v1/cloud1.jpg',
+          publicId: 'cloud_1',
+          orientation: 'landscape',
+          groupId: 'grp_a',
+          primaryProvider: 'cloudinary',
+          ownerNodeId: 'nodeA'
+        });
+
+        mockPrisma.image.findMany.mockResolvedValueOnce([cloudRow, tgRow]);
+        const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0.6);
+
+        const metrics1 = { addDbQueries: jest.fn() } as any;
+        const metrics2 = { addDbQueries: jest.fn() } as any;
+
+        // 并发冷启动仅触发 1 次全表目录加载
+        const [first, second] = await Promise.all([
+          databaseService.selectRandomImages({ count: 1, includeTelegram: true, metrics: metrics1 }),
+          databaseService.selectRandomImages({ count: 1, includeTelegram: true, metrics: metrics2 })
+        ]);
+
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.image.count).not.toHaveBeenCalled();
+        expect(mockPrisma.image.findUnique).not.toHaveBeenCalled();
+        expect(first.queryCount + second.queryCount).toBe(1);
+        expect(first.candidateCount).toBe(2);
+        expect(first.images[0]).toEqual({
+          id: 'img_tg_1',
+          url: '/api/telegram/image?file_id=AgAC123',
+          publicId: 'tg_1',
+          orientation: 'portrait',
+          groupId: 'grp_tg',
+          uploadedAt: new Date('2026-05-15T00:00:00.000Z'),
+          primaryProvider: 'telegram',
+          ownerNodeId: 'nodeB',
+          telegramFileId: 'AgAC123',
+          telegramFilePath: 'photos/file_1.jpg',
+          telegramBotToken: '123456:ABC',
+          storageMetadata: JSON.stringify({ telegramBotId: '123456' })
+        });
+
+        // 预热后调用 selectRandomImages / getRandomImages / getRandomImagesIncludingTelegram 全部 0 DB 查询
+        const warmMetrics = { addDbQueries: jest.fn() } as any;
+        const warm = await databaseService.selectRandomImages({
+          count: 1,
+          includeTelegram: true,
+          metrics: warmMetrics
+        });
+        expect(warm.queryCount).toBe(0);
+        expect(warmMetrics.addDbQueries).toHaveBeenCalledWith(0);
+
+        // getRandomImages 自动排除 telegram
+        const nonTg = await databaseService.getRandomImages(1);
+        expect(nonTg).toHaveLength(1);
+        expect(nonTg[0].id).toBe('img_cloud_1');
+
+        // getRandomImagesIncludingTelegram 包含 telegram
+        const withTg = await databaseService.getRandomImagesIncludingTelegram(1, 'grp_tg');
+        expect(withTg).toHaveLength(1);
+        expect(withTg[0].id).toBe('img_tg_1');
+
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.image.count).not.toHaveBeenCalled();
+        expect(mockPrisma.image.findUnique).not.toHaveBeenCalled();
+
+        randomSpy.mockRestore();
+      });
+
+      it('内存目录过滤条件与 SQL 路径完全一致（groupIds/unassigned/providers/orientation/excludeIds/ownerNode/nodeProvider/timeWeighting）', async () => {
+        const rows = [
+          createCatalogRow({
+            id: 'img_1',
+            publicId: 'p1',
+            groupId: 'grp_a',
+            primaryProvider: 'cloudinary',
+            orientation: 'landscape',
+            ownerNodeId: 'nodeA',
+            uploadedAt: new Date('2026-05-10T00:00:00.000Z')
+          }),
+          createCatalogRow({
+            id: 'img_2',
+            publicId: 'p2',
+            groupId: null,
+            primaryProvider: 'cloudinary',
+            orientation: 'portrait',
+            ownerNodeId: null,
+            uploadedAt: new Date('2026-05-15T00:00:00.000Z')
+          }),
+          createCatalogRow({
+            id: 'img_3',
+            publicId: 'p3',
+            groupId: 'grp_b',
+            primaryProvider: 'tgstate',
+            orientation: 'square',
+            ownerNodeId: 'nodeB',
+            uploadedAt: new Date('2026-04-10T00:00:00.000Z')
+          }),
+          createCatalogRow({
+            id: 'img_4',
+            publicId: 'p4',
+            groupId: 'grp_a',
+            primaryProvider: 'telegram',
+            orientation: 'landscape',
+            ownerNodeId: 'nodeB',
+            uploadedAt: new Date('2026-04-20T00:00:00.000Z')
+          })
+        ];
+
+        mockPrisma.image.findMany.mockResolvedValueOnce(rows);
+
+        // 1) unassigned 单独筛选
+        const unassigned = await databaseService.selectRandomImages({
+          count: 1,
+          groupIds: ['unassigned'],
+          includeTelegram: true
+        });
+        expect(unassigned.candidateCount).toBe(1);
+        expect(unassigned.images[0].id).toBe('img_2');
+
+        // 2) unassigned + normal group 组合筛选
+        const combo = await databaseService.selectRandomImages({
+          count: 5,
+          groupIds: ['grp_b', 'unassigned'],
+          includeTelegram: true
+        });
+        expect(combo.candidateCount).toBe(2);
+        expect(combo.images.map((i) => i.id).sort()).toEqual(['img_2', 'img_3']);
+
+        // 3) providers + includeTelegram=false 过滤 telegram
+        const onlyTgDisabled = await databaseService.selectRandomImages({
+          count: 1,
+          providers: ['telegram'],
+          includeTelegram: false
+        });
+        expect(onlyTgDisabled.images).toEqual([]);
+        expect(onlyTgDisabled.candidateCount).toBe(0);
+
+        // 4) orientation + excludeIds
+        const orientExcluded = await databaseService.selectRandomImages({
+          count: 1,
+          orientation: 'landscape',
+          excludeIds: ['img_1'],
+          includeTelegram: true
+        });
+        expect(orientExcluded.candidateCount).toBe(1);
+        expect(orientExcluded.images[0].id).toBe('img_4');
+
+        // 5) excludeOwnerNodeIds 放行 ownerNodeId=null 历史图
+        const excludeNodeA = await databaseService.selectRandomImages({
+          count: 10,
+          excludeOwnerNodeIds: ['nodeA', 'nodeB'],
+          includeTelegram: true
+        });
+        expect(excludeNodeA.candidateCount).toBe(1);
+        expect(excludeNodeA.images[0].id).toBe('img_2');
+
+        // 6) excludeNodeProviders：禁用 nodeA+cloudinary 不误杀 ownerNodeId=null
+        const excludeNodeACloud = await databaseService.selectRandomImages({
+          count: 10,
+          providers: ['cloudinary'],
+          excludeNodeProviders: [{ ownerNodeId: 'nodeA', provider: 'cloudinary' }],
+          includeTelegram: true
+        });
+        expect(excludeNodeACloud.candidateCount).toBe(1);
+        expect(excludeNodeACloud.images[0].id).toBe('img_2');
+
+        // 7) excludeNodeProviders：禁用 unknown+cloudinary 排除 ownerNodeId=null
+        const excludeUnknownCloud = await databaseService.selectRandomImages({
+          count: 10,
+          providers: ['cloudinary'],
+          excludeNodeProviders: [{ ownerNodeId: 'unknown', provider: 'cloudinary' }],
+          includeTelegram: true
+        });
+        expect(excludeUnknownCloud.candidateCount).toBe(1);
+        expect(excludeUnknownCloud.images[0].id).toBe('img_1');
+
+        // 8) timeWeighting：窗口内 2 张 (img_1, img_2)，窗口外 2 张 (img_3, img_4)，weight=5
+        // insideWeighted=10, outside=2, total=12
+        const tw = {
+          start: new Date('2026-05-01T00:00:00.000Z'),
+          end: new Date('2026-05-31T23:59:59.000Z'),
+          weight: 5,
+          source: 'fixed' as const,
+          cacheKey: 'fixed:may'
+        };
+        const randomSpy = jest.spyOn(Math, 'random')
+          .mockReturnValueOnce(0.5) // 6 < 10 => inside
+          .mockReturnValueOnce(0.6) // index 1 => img_2
+          .mockReturnValueOnce(0.95) // 11.4 >= 10 => outside
+          .mockReturnValueOnce(0.1); // index 0 => img_3
+
+        const pickInside = await databaseService.selectRandomImages({
+          count: 1,
+          includeTelegram: true,
+          timeWeighting: tw
+        });
+        expect(pickInside.images[0].id).toBe('img_2');
+        expect(pickInside.queryCount).toBe(0);
+
+        const pickOutside = await databaseService.selectRandomImages({
+          count: 1,
+          includeTelegram: true,
+          timeWeighting: tw
+        });
+        expect(pickOutside.images[0].id).toBe('img_3');
+        expect(pickOutside.queryCount).toBe(0);
+
+        // 全程仅冷启动 1 次 findMany
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(1);
+        randomSpy.mockRestore();
+      });
+
+      it('saveImage/updateImage/bulkUpdateImages/deleteImage/bulkDeleteImages/deleteGroup 应立即写穿透内存目录', async () => {
+        mockPrisma.image.findMany.mockResolvedValueOnce([
+          createCatalogRow({ id: 'img_init_1', publicId: 'init_1', groupId: 'grp_1' }),
+          createCatalogRow({ id: 'img_init_2', publicId: 'init_2', groupId: 'grp_1' })
+        ]);
+
+        // 预热目录
+        const initRes = await databaseService.selectRandomImages({ count: 10, includeTelegram: true });
+        expect(initRes.images.map((i) => i.id).sort()).toEqual(['img_init_1', 'img_init_2']);
+
+        // 1) saveImage 写穿透
+        mockPrisma.counter.update.mockResolvedValueOnce({ id: 'image_counter', value: 3 });
+        mockPrisma.image.create.mockResolvedValueOnce(
+          createCatalogRow({
+            id: 'img_000003',
+            url: 'https://example.com/new3.jpg',
+            publicId: 'new3',
+            groupId: 'grp_2',
+            primaryProvider: 'tgstate'
+          })
+        );
+        mockPrisma.group.update.mockResolvedValueOnce({});
+        await databaseService.saveImage({
+          url: 'https://example.com/new3.jpg',
+          publicId: 'new3',
+          groupId: 'grp_2',
+          primaryProvider: 'tgstate'
+        });
+
+        const afterSave = await databaseService.selectRandomImages({
+          count: 10,
+          groupIds: ['grp_2'],
+          includeTelegram: true
+        });
+        expect(afterSave.images.map((i) => i.id)).toEqual(['img_000003']);
+        expect(afterSave.queryCount).toBe(0);
+
+        // 2) updateImage 写穿透（将 img_init_1 移到 grp_2）
+        mockPrisma.image.findUnique.mockResolvedValueOnce({ id: 'img_init_1', groupId: 'grp_1' });
+        mockPrisma.group.updateMany.mockResolvedValueOnce({ count: 1 });
+        mockPrisma.group.update.mockResolvedValueOnce({});
+        mockPrisma.image.update.mockResolvedValueOnce(
+          createCatalogRow({ id: 'img_init_1', publicId: 'init_1', groupId: 'grp_2' })
+        );
+        await databaseService.updateImage('img_init_1', { groupId: 'grp_2' });
+
+        const afterUpdate = await databaseService.selectRandomImages({
+          count: 10,
+          groupIds: ['grp_2'],
+          includeTelegram: true
+        });
+        expect(afterUpdate.images.map((i) => i.id).sort()).toEqual(['img_000003', 'img_init_1']);
+
+        // 3) bulkUpdateImages 写穿透（将 img_init_1 和 img_000003 移到 grp_3）
+        mockPrisma.image.findMany.mockResolvedValueOnce([
+          { id: 'img_init_1', groupId: 'grp_2' },
+          { id: 'img_000003', groupId: 'grp_2' }
+        ]);
+        mockPrisma.image.updateMany.mockResolvedValueOnce({ count: 2 });
+        mockPrisma.group.findUnique.mockResolvedValueOnce({ imageCount: 2 });
+        mockPrisma.group.update.mockResolvedValue({});
+        await databaseService.bulkUpdateImages(['img_init_1', 'img_000003'], { groupId: 'grp_3' });
+
+        const afterBulkUpdate = await databaseService.selectRandomImages({
+          count: 10,
+          groupIds: ['grp_3'],
+          includeTelegram: true
+        });
+        expect(afterBulkUpdate.images.map((i) => i.id).sort()).toEqual(['img_000003', 'img_init_1']);
+
+        // 4) deleteGroup 写穿透（删除 grp_3，其下图片变为 unassigned）
+        mockPrisma.image.updateMany.mockResolvedValueOnce({ count: 2 });
+        mockPrisma.group.delete.mockResolvedValueOnce({});
+        await databaseService.deleteGroup('grp_3');
+
+        const afterDeleteGroup = await databaseService.selectRandomImages({
+          count: 10,
+          groupIds: ['unassigned'],
+          includeTelegram: true
+        });
+        expect(afterDeleteGroup.images.map((i) => i.id).sort()).toEqual(['img_000003', 'img_init_1']);
+
+        // 5) deleteImage 写穿透
+        mockPrisma.image.findUnique.mockResolvedValueOnce({ id: 'img_init_1', groupId: null });
+        mockPrisma.image.delete.mockResolvedValueOnce({});
+        await databaseService.deleteImage('img_init_1');
+
+        const afterDelete = await databaseService.selectRandomImages({ count: 10, includeTelegram: true });
+        expect(afterDelete.images.map((i) => i.id).sort()).toEqual(['img_000003', 'img_init_2']);
+
+        // 6) bulkDeleteImages 写穿透
+        mockPrisma.image.findMany.mockResolvedValueOnce([{ id: 'img_000003', groupId: null }]);
+        mockPrisma.image.deleteMany.mockResolvedValueOnce({ count: 1 });
+        await databaseService.bulkDeleteImages(['img_000003']);
+
+        const afterBulkDelete = await databaseService.selectRandomImages({ count: 10, includeTelegram: true });
+        expect(afterBulkDelete.images.map((i) => i.id)).toEqual(['img_init_2']);
+      });
+
+      it('invalidateGroupAndStatsCache 应触发已预热目录的后台刷新', async () => {
+        mockPrisma.image.findMany
+          .mockResolvedValueOnce([createCatalogRow({ id: 'img_v1', publicId: 'v1' })])
+          .mockResolvedValueOnce([createCatalogRow({ id: 'img_v2', publicId: 'v2' })]);
+
+        const first = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(first.images[0].id).toBe('img_v1');
+
+        databaseService.invalidateGroupAndStatsCache();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const second = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(second.images[0].id).toBe('img_v2');
+        expect(second.queryCount).toBe(0);
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(2);
+      });
+
+      it('TTL 过期后后台刷新遇到 P1001 时应继续服务旧目录并按 5s 退避', async () => {
+        const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        let now = 1_700_300_000_000;
+        jest.spyOn(Date, 'now').mockImplementation(() => now);
+        const p1001Error = Object.assign(new Error("Can't reach database server"), { code: 'P1001' });
+
+        mockPrisma.image.findMany
+          .mockResolvedValueOnce([createCatalogRow({ id: 'img_stale', publicId: 'stale' })])
+          .mockRejectedValueOnce(p1001Error)
+          .mockResolvedValueOnce([createCatalogRow({ id: 'img_fresh', publicId: 'fresh' })]);
+
+        const first = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(first.images[0].id).toBe('img_stale');
+        expect(first.queryCount).toBe(1);
+
+        // 超过 60s TTL，后台刷新触发 P1001：当前请求立即返回旧目录（0 DB 阻塞）
+        now += 61_000;
+        const staleResp = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(staleResp.images[0].id).toBe('img_stale');
+        expect(staleResp.queryCount).toBe(0);
+
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(2);
+
+        // 5s 退避期内不再触发刷新
+        now += 2_000;
+        const duringBackoff = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(duringBackoff.images[0].id).toBe('img_stale');
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(2);
+
+        // 超过退避期后恢复刷新
+        now += 4_000;
+        await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const freshResp = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(freshResp.images[0].id).toBe('img_fresh');
+        expect(freshResp.queryCount).toBe(0);
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(3);
+
+        consoleErrorSpy.mockRestore();
+      });
+
+      it('超过 IMAGE_CATALOG_MAX_ENTRIES 上限时应透明回退到 randomPoolCache/DB 路径', async () => {
+        process.env.IMAGE_CATALOG_MAX_ENTRIES = '2';
+
+        // 目录加载请求 take=3 返回 3 条（触发 overflow）
+        mockPrisma.image.findMany
+          .mockResolvedValueOnce([
+            createCatalogRow({ id: 'img_1' }),
+            createCatalogRow({ id: 'img_2' }),
+            createCatalogRow({ id: 'img_3' })
+          ])
+          // 回退到 randomPoolCache 路径时的轻量查询
+          .mockResolvedValueOnce([
+            { id: 'img_1', uploadedAt: new Date('2026-05-10T00:00:00.000Z') },
+            { id: 'img_2', uploadedAt: new Date('2026-05-11T00:00:00.000Z') },
+            { id: 'img_3', uploadedAt: new Date('2026-05-12T00:00:00.000Z') }
+          ]);
+        mockPrisma.image.count.mockResolvedValueOnce(3);
+        mockPrisma.image.findUnique.mockResolvedValueOnce(
+          createRandomImageRow({ id: 'img_2', publicId: 'p2' })
+        );
+
+        const randomSpy = jest.spyOn(Math, 'random').mockReturnValue(0.5);
+        const res = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+
+        expect(res.images[0]).toMatchObject({ id: 'img_2', publicId: 'p2' });
+        expect(mockPrisma.image.count).toHaveBeenCalledTimes(1);
+        expect(mockPrisma.image.findUnique).toHaveBeenCalledTimes(1);
+
+        // 再次请求在 overflow TTL 内直接走 randomPoolCache，不重复尝试加载超限目录
+        mockPrisma.image.findUnique.mockResolvedValueOnce(
+          createRandomImageRow({ id: 'img_2', publicId: 'p2' })
+        );
+        const res2 = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(res2.images[0].id).toBe('img_2');
+        expect(mockPrisma.image.findMany).toHaveBeenCalledTimes(2);
+
+        randomSpy.mockRestore();
+      });
+
+      it('当 findMany 返回非数组（极简测试 mock）时应安全回退到 randomPoolCache/DB 路径', async () => {
+        mockPrisma.image.findMany
+          .mockResolvedValueOnce(undefined)
+          .mockResolvedValueOnce([{ id: 'img_fallback', uploadedAt: new Date('2026-05-15T00:00:00.000Z') }]);
+        mockPrisma.image.count.mockResolvedValueOnce(1);
+        mockPrisma.image.findUnique.mockResolvedValueOnce(
+          createRandomImageRow({ id: 'img_fallback', publicId: 'fallback' })
+        );
+
+        const res = await databaseService.selectRandomImages({ count: 1, includeTelegram: true });
+        expect(res.images[0]).toMatchObject({ id: 'img_fallback', publicId: 'fallback' });
+      });
     });
 
     it('搜索图片不应传入 MySQL 不支持的 mode: insensitive', async () => {

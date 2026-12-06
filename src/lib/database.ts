@@ -27,6 +27,7 @@ import {
   buildExcludeNodeProviderWhereConditions,
   createDefaultNodeProviderAvailability,
   normalizeNodeProviderAvailability,
+  UNKNOWN_OWNER_NODE_ID,
   type ExcludedNodeProvider
 } from '@/lib/node-provider-availability';
 import {
@@ -75,6 +76,105 @@ const SWARM_CONFIG_CACHE_TTL_MS = 20_000;
 const RANDOM_POOL_CACHE_TTL_MS = 20_000;
 const RANDOM_POOL_MAX_KEYS = 32;
 const RANDOM_POOL_MAX_ENTRIES_PER_KEY = 50_000;
+const DEFAULT_IMAGE_CATALOG_MAX_ENTRIES = 50_000;
+const IMAGE_CATALOG_TTL_MS = 60_000;
+const IMAGE_CATALOG_ERROR_BACKOFF_MS = 5_000;
+const STRING_INTERN_POOL_MAX_ENTRIES = 4_096;
+
+function getImageCatalogMaxEntries(): number {
+  const raw = process.env.IMAGE_CATALOG_MAX_ENTRIES;
+  if (raw == null || raw.trim() === '') {
+    return DEFAULT_IMAGE_CATALOG_MAX_ENTRIES;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_IMAGE_CATALOG_MAX_ENTRIES;
+  }
+  return Math.floor(parsed);
+}
+
+class StringInternPool {
+  private pool = new Map<string, string>();
+
+  constructor(private readonly maxEntries: number = STRING_INTERN_POOL_MAX_ENTRIES) {}
+
+  intern(value?: string | null): string | null {
+    if (value == null || value === '') {
+      return null;
+    }
+    const existing = this.pool.get(value);
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (this.pool.size < this.maxEntries) {
+      this.pool.set(value, value);
+    }
+    return value;
+  }
+
+  internRequired(value: string | null | undefined, fallback: string): string {
+    const normalized = value || fallback;
+    const existing = this.pool.get(normalized);
+    if (existing !== undefined) {
+      return existing;
+    }
+    if (this.pool.size < this.maxEntries) {
+      this.pool.set(normalized, normalized);
+    }
+    return normalized;
+  }
+
+  clear(): void {
+    this.pool.clear();
+  }
+}
+
+const CATALOG_IMAGE_SELECT = {
+  id: true,
+  url: true,
+  publicId: true,
+  orientation: true,
+  groupId: true,
+  uploadedAt: true,
+  primaryProvider: true,
+  ownerNodeId: true,
+  telegramFileId: true,
+  telegramFilePath: true,
+  telegramBotToken: true,
+  storageMetadata: true
+} as const;
+
+interface CatalogImageRow {
+  id: string;
+  url: string;
+  publicId: string;
+  orientation?: string | null;
+  groupId?: string | null;
+  uploadedAt?: Date | string | null;
+  primaryProvider?: string | null;
+  ownerNodeId?: string | null;
+  telegramFileId?: string | null;
+  telegramFilePath?: string | null;
+  telegramBotToken?: string | null;
+  storageMetadata?: string | null;
+}
+
+interface CompactImageCatalogEntry {
+  id: string;
+  url: string;
+  publicId: string;
+  orientation: string | null;
+  groupId: string | null;
+  uploadedAtMs: number;
+  primaryProvider: string;
+  ownerNodeId: string | null;
+  telegramFileId: string | null;
+  telegramFilePath: string | null;
+  telegramBotToken: string | null;
+  storageMetadata: string | null;
+}
+
+type ImageCatalogRefreshResult = 'loaded' | 'overflow' | 'fallback' | 'error';
 
 interface RandomCandidateEntry {
   id: string;
@@ -274,6 +374,17 @@ export class DatabaseService {
   private statsCache: CachedValue<{ totalImages: number; totalGroups: number }> | null = null;
   private swarmConfigCache: CachedValue<SwarmConfig | null> | null = null;
   private randomPoolCache = new Map<string, RandomCandidatePool>();
+  private imageCatalogEntries: CompactImageCatalogEntry[] = [];
+  private imageCatalogIndexById = new Map<string, number>();
+  private imageCatalogInternPool = new StringInternPool();
+  private imageCatalogLoaded = false;
+  private imageCatalogExpiresAt = 0;
+  private imageCatalogOverflowUntil = 0;
+  private imageCatalogNextRetryAt = 0;
+  private imageCatalogInflight: Promise<ImageCatalogRefreshResult> | null = null;
+  private imageCatalogEpoch = 0;
+  private imageCatalogMutationVersion = 0;
+  private imageCatalogNeedsReRefresh = false;
 
   constructor() {
     // 构造函数为空，使用全局Prisma实例
@@ -581,12 +692,431 @@ export class DatabaseService {
   }
 
   /**
-   * 供外部服务（如 StorageDatabaseService）在写入/删除图片后同步失效分组、统计及随机候选池缓存
+   * 供外部服务（如 StorageDatabaseService）在写入/删除图片后同步失效分组、统计及随机候选池缓存，
+   * 并对已预热的内存图片目录触发异步后台刷新（SWR）。
    */
   public invalidateGroupAndStatsCache(): void {
     this.groupsCache = null;
     this.statsCache = null;
     this.randomPoolCache.clear();
+    this.imageCatalogExpiresAt = 0;
+    this.imageCatalogOverflowUntil = 0;
+    this.imageCatalogNextRetryAt = 0;
+    this.imageCatalogMutationVersion += 1;
+
+    const maxEntries = getImageCatalogMaxEntries();
+    if (this.imageCatalogLoaded && maxEntries > 0) {
+      if (this.imageCatalogInflight) {
+        this.imageCatalogNeedsReRefresh = true;
+      } else {
+        void this.refreshImageCatalog(maxEntries);
+      }
+    }
+  }
+
+  private resetImageCatalog(): void {
+    this.imageCatalogEntries = [];
+    this.imageCatalogIndexById = new Map<string, number>();
+    this.imageCatalogInternPool.clear();
+    this.imageCatalogLoaded = false;
+    this.imageCatalogExpiresAt = 0;
+    this.imageCatalogOverflowUntil = 0;
+    this.imageCatalogNextRetryAt = 0;
+    this.imageCatalogInflight = null;
+    this.imageCatalogNeedsReRefresh = false;
+    this.imageCatalogEpoch += 1;
+    this.imageCatalogMutationVersion += 1;
+  }
+
+  private toCompactCatalogEntry(
+    row: CatalogImageRow,
+    internPool: StringInternPool
+  ): CompactImageCatalogEntry {
+    const rawUploadedAt = row.uploadedAt;
+    const parsedMs = rawUploadedAt instanceof Date
+      ? rawUploadedAt.getTime()
+      : rawUploadedAt
+      ? new Date(rawUploadedAt).getTime()
+      : Date.now();
+    const uploadedAtMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+
+    return {
+      id: row.id,
+      url: row.url,
+      publicId: row.publicId,
+      orientation: internPool.intern(row.orientation),
+      groupId: internPool.intern(row.groupId),
+      uploadedAtMs,
+      primaryProvider: internPool.internRequired(row.primaryProvider, 'cloudinary'),
+      ownerNodeId: internPool.intern(row.ownerNodeId),
+      telegramFileId: row.telegramFileId || null,
+      telegramFilePath: row.telegramFilePath || null,
+      telegramBotToken: internPool.intern(row.telegramBotToken),
+      storageMetadata: row.storageMetadata || null
+    };
+  }
+
+  private mapCatalogEntryToImage(entry: CompactImageCatalogEntry): Image {
+    return {
+      id: entry.id,
+      url: entry.url,
+      publicId: entry.publicId,
+      orientation: normalizeOrientationValue(entry.orientation),
+      groupId: entry.groupId || undefined,
+      uploadedAt: new Date(entry.uploadedAtMs),
+      primaryProvider: entry.primaryProvider || 'cloudinary',
+      ownerNodeId: entry.ownerNodeId || undefined,
+      telegramFileId: entry.telegramFileId || undefined,
+      telegramFilePath: entry.telegramFilePath || undefined,
+      telegramBotToken: entry.telegramBotToken || undefined,
+      storageMetadata: entry.storageMetadata || undefined
+    };
+  }
+
+  private refreshImageCatalog(maxEntries: number): Promise<ImageCatalogRefreshResult> {
+    if (this.imageCatalogInflight) {
+      return this.imageCatalogInflight;
+    }
+
+    if (maxEntries <= 0 || typeof prisma.image?.findMany !== 'function') {
+      return Promise.resolve('fallback');
+    }
+
+    const startEpoch = this.imageCatalogEpoch;
+    const startMutationVersion = this.imageCatalogMutationVersion;
+
+    let task: Promise<ImageCatalogRefreshResult>;
+    task = (async (): Promise<ImageCatalogRefreshResult> => {
+      try {
+        const rows = await prisma.image.findMany({
+          select: CATALOG_IMAGE_SELECT,
+          take: maxEntries + 1
+        });
+
+        if (!Array.isArray(rows)) {
+          return 'fallback';
+        }
+
+        if (startEpoch !== this.imageCatalogEpoch) {
+          return 'fallback';
+        }
+
+        if (rows.length > maxEntries) {
+          this.imageCatalogEntries = [];
+          this.imageCatalogIndexById = new Map<string, number>();
+          this.imageCatalogInternPool.clear();
+          this.imageCatalogLoaded = false;
+          this.imageCatalogExpiresAt = 0;
+          this.imageCatalogOverflowUntil = Date.now() + IMAGE_CATALOG_TTL_MS;
+          this.imageCatalogNextRetryAt = 0;
+          return 'overflow';
+        }
+
+        if (
+          rows.length > 0 &&
+          !rows.every(
+            (row) =>
+              row &&
+              typeof row.id === 'string' &&
+              typeof row.url === 'string' &&
+              typeof row.publicId === 'string'
+          )
+        ) {
+          return 'fallback';
+        }
+
+        if (startMutationVersion !== this.imageCatalogMutationVersion) {
+          if (this.imageCatalogLoaded) {
+            this.imageCatalogExpiresAt = 0;
+            return 'loaded';
+          }
+          return 'fallback';
+        }
+
+        const nextInternPool = new StringInternPool();
+        const nextEntries: CompactImageCatalogEntry[] = new Array(rows.length);
+        const nextIndexById = new Map<string, number>();
+
+        for (let i = 0; i < rows.length; i += 1) {
+          const entry = this.toCompactCatalogEntry(rows[i] as CatalogImageRow, nextInternPool);
+          nextEntries[i] = entry;
+          nextIndexById.set(entry.id, i);
+        }
+
+        this.imageCatalogEntries = nextEntries;
+        this.imageCatalogIndexById = nextIndexById;
+        this.imageCatalogInternPool = nextInternPool;
+        this.imageCatalogLoaded = true;
+        this.imageCatalogExpiresAt = Date.now() + IMAGE_CATALOG_TTL_MS;
+        this.imageCatalogOverflowUntil = 0;
+        this.imageCatalogNextRetryAt = 0;
+        return 'loaded';
+      } catch (error) {
+        console.error('刷新内存图片目录失败:', error);
+        if (startEpoch === this.imageCatalogEpoch) {
+          this.imageCatalogNextRetryAt = Date.now() + IMAGE_CATALOG_ERROR_BACKOFF_MS;
+        }
+        return 'error';
+      }
+    })().finally(() => {
+      if (this.imageCatalogInflight === task) {
+        this.imageCatalogInflight = null;
+      }
+      if (this.imageCatalogNeedsReRefresh && startEpoch === this.imageCatalogEpoch) {
+        this.imageCatalogNeedsReRefresh = false;
+        const currentMax = getImageCatalogMaxEntries();
+        if (currentMax > 0 && this.imageCatalogLoaded) {
+          void this.refreshImageCatalog(currentMax);
+        }
+      }
+    });
+
+    this.imageCatalogInflight = task;
+    return task;
+  }
+
+  private writeThroughCatalogUpsert(row: CatalogImageRow): void {
+    this.imageCatalogMutationVersion += 1;
+    if (!this.imageCatalogLoaded) {
+      return;
+    }
+
+    const existingIndex = this.imageCatalogIndexById.get(row.id);
+    const maxEntries = getImageCatalogMaxEntries();
+    if (existingIndex === undefined && maxEntries > 0 && this.imageCatalogEntries.length >= maxEntries) {
+      this.imageCatalogEntries = [];
+      this.imageCatalogIndexById = new Map<string, number>();
+      this.imageCatalogInternPool.clear();
+      this.imageCatalogLoaded = false;
+      this.imageCatalogExpiresAt = 0;
+      this.imageCatalogOverflowUntil = Date.now() + IMAGE_CATALOG_TTL_MS;
+      return;
+    }
+
+    const entry = this.toCompactCatalogEntry(row, this.imageCatalogInternPool);
+    if (existingIndex !== undefined) {
+      this.imageCatalogEntries[existingIndex] = entry;
+    } else {
+      this.imageCatalogIndexById.set(entry.id, this.imageCatalogEntries.length);
+      this.imageCatalogEntries.push(entry);
+    }
+  }
+
+  private writeThroughCatalogUpdateGroup(ids: string[], nextGroupId: string | null): void {
+    this.imageCatalogMutationVersion += 1;
+    if (!this.imageCatalogLoaded || ids.length === 0) {
+      return;
+    }
+
+    const internedGroupId = this.imageCatalogInternPool.intern(nextGroupId);
+    for (const id of ids) {
+      const index = this.imageCatalogIndexById.get(id);
+      if (index !== undefined) {
+        this.imageCatalogEntries[index].groupId = internedGroupId;
+      }
+    }
+  }
+
+  private writeThroughCatalogDelete(ids: string[]): void {
+    this.imageCatalogMutationVersion += 1;
+    if (!this.imageCatalogLoaded || ids.length === 0) {
+      return;
+    }
+
+    for (const id of ids) {
+      const index = this.imageCatalogIndexById.get(id);
+      if (index === undefined) {
+        continue;
+      }
+      const lastIndex = this.imageCatalogEntries.length - 1;
+      if (index !== lastIndex) {
+        const lastEntry = this.imageCatalogEntries[lastIndex];
+        this.imageCatalogEntries[index] = lastEntry;
+        this.imageCatalogIndexById.set(lastEntry.id, index);
+      }
+      this.imageCatalogEntries.pop();
+      this.imageCatalogIndexById.delete(id);
+    }
+  }
+
+  private writeThroughCatalogClearGroup(groupId: string): void {
+    this.imageCatalogMutationVersion += 1;
+    if (!this.imageCatalogLoaded) {
+      return;
+    }
+
+    for (let i = 0; i < this.imageCatalogEntries.length; i += 1) {
+      if (this.imageCatalogEntries[i].groupId === groupId) {
+        this.imageCatalogEntries[i].groupId = null;
+      }
+    }
+  }
+
+  private selectFromImageCatalog(params: {
+    count: number;
+    groupIds?: string[];
+    orientation?: OrientationFilter;
+    providers?: string[];
+    includeTelegram: boolean;
+    excludeIds?: string[];
+    excludeOwnerNodeIds?: string[];
+    excludeNodeProviders?: ExcludedNodeProvider[];
+    timeWeighting?: TimeWeightingOptions;
+  }): { images: Image[]; candidateCount: number } {
+    const entries = this.imageCatalogEntries;
+    if (entries.length === 0) {
+      return { images: [], candidateCount: 0 };
+    }
+
+    const groupIds = (params.groupIds || []).filter(Boolean);
+    const hasGroupFilter = groupIds.length > 0;
+    const includesUnassigned = hasGroupFilter && groupIds.includes('unassigned');
+    const normalGroupSet = hasGroupFilter
+      ? new Set(groupIds.filter((groupId) => groupId !== 'unassigned'))
+      : null;
+
+    const normalizedProviders = [...new Set((params.providers || []).filter(Boolean))];
+    let allowedProviderSet: Set<string> | null = null;
+    if (normalizedProviders.length > 0) {
+      const allowed = params.includeTelegram
+        ? normalizedProviders
+        : normalizedProviders.filter((provider) => provider !== 'telegram');
+      if (allowed.length === 0) {
+        return { images: [], candidateCount: 0 };
+      }
+      allowedProviderSet = new Set(allowed);
+    }
+    const excludeTelegram = allowedProviderSet === null && !params.includeTelegram;
+
+    const orientation = params.orientation;
+    const excludeIdSet = params.excludeIds && params.excludeIds.length > 0
+      ? new Set(params.excludeIds)
+      : null;
+    const excludeOwnerNodeSet = params.excludeOwnerNodeIds && params.excludeOwnerNodeIds.length > 0
+      ? new Set(params.excludeOwnerNodeIds.filter(Boolean))
+      : null;
+    const excludedNodeProviderPairs = (params.excludeNodeProviders || []).filter(
+      (item): item is ExcludedNodeProvider => Boolean(item?.ownerNodeId && item?.provider)
+    );
+    const excludedNodeProviderSet = excludedNodeProviderPairs.length > 0
+      ? new Set(excludedNodeProviderPairs.map((item) => `${item.ownerNodeId}\0${item.provider}`))
+      : null;
+
+    const hasAnyFilter =
+      hasGroupFilter ||
+      allowedProviderSet !== null ||
+      excludeTelegram ||
+      Boolean(orientation) ||
+      (excludeIdSet !== null && excludeIdSet.size > 0) ||
+      (excludeOwnerNodeSet !== null && excludeOwnerNodeSet.size > 0) ||
+      excludedNodeProviderSet !== null;
+
+    if (!hasAnyFilter && !params.timeWeighting && params.count === 1) {
+      const idx = Math.floor(Math.random() * entries.length);
+      return {
+        images: [this.mapCatalogEntryToImage(entries[idx])],
+        candidateCount: entries.length
+      };
+    }
+
+    const matching: CompactImageCatalogEntry[] = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+
+      if (hasGroupFilter) {
+        const matchedGroup = entry.groupId === null
+          ? includesUnassigned
+          : Boolean(normalGroupSet && normalGroupSet.has(entry.groupId));
+        if (!matchedGroup) continue;
+      }
+
+      if (allowedProviderSet !== null) {
+        if (!allowedProviderSet.has(entry.primaryProvider)) continue;
+      } else if (excludeTelegram && entry.primaryProvider === 'telegram') {
+        continue;
+      }
+
+      if (orientation && entry.orientation !== orientation) {
+        continue;
+      }
+
+      if (excludeIdSet && excludeIdSet.has(entry.id)) {
+        continue;
+      }
+
+      if (excludeOwnerNodeSet && entry.ownerNodeId !== null && excludeOwnerNodeSet.has(entry.ownerNodeId)) {
+        continue;
+      }
+
+      if (excludedNodeProviderSet) {
+        const effectiveOwner = entry.ownerNodeId ?? UNKNOWN_OWNER_NODE_ID;
+        if (excludedNodeProviderSet.has(`${effectiveOwner}\0${entry.primaryProvider}`)) {
+          continue;
+        }
+      }
+
+      matching.push(entry);
+    }
+
+    const candidateCount = matching.length;
+    if (candidateCount === 0) {
+      return { images: [], candidateCount: 0 };
+    }
+
+    const picked: Image[] = [];
+    const targetCount = Math.min(params.count, candidateCount);
+
+    if (!params.timeWeighting) {
+      for (let i = 0; i < targetCount; i += 1) {
+        const idx = Math.floor(Math.random() * matching.length);
+        const chosen = matching[idx];
+        picked.push(this.mapCatalogEntryToImage(chosen));
+        if (i + 1 < targetCount) {
+          const lastIdx = matching.length - 1;
+          if (idx !== lastIdx) {
+            matching[idx] = matching[lastIdx];
+          }
+          matching.pop();
+        }
+      }
+      return { images: picked, candidateCount };
+    }
+
+    const startMs = params.timeWeighting.start.getTime();
+    const endMs = params.timeWeighting.end.getTime();
+    const inside: CompactImageCatalogEntry[] = [];
+    const outside: CompactImageCatalogEntry[] = [];
+
+    for (let i = 0; i < matching.length; i += 1) {
+      const entry = matching[i];
+      if (entry.uploadedAtMs >= startMs && entry.uploadedAtMs <= endMs) {
+        inside.push(entry);
+      } else {
+        outside.push(entry);
+      }
+    }
+
+    for (let i = 0; i < targetCount; i += 1) {
+      const insideWeightedCount = inside.length * params.timeWeighting.weight;
+      const weightedTotal = insideWeightedCount + outside.length;
+      const selectedInside = Math.random() * weightedTotal < insideWeightedCount;
+      const bucket = selectedInside ? inside : outside;
+      if (bucket.length === 0) {
+        break;
+      }
+      const idx = Math.floor(Math.random() * bucket.length);
+      const chosen = bucket[idx];
+      picked.push(this.mapCatalogEntryToImage(chosen));
+      if (i + 1 < targetCount) {
+        const lastIdx = bucket.length - 1;
+        if (idx !== lastIdx) {
+          bucket[idx] = bucket[lastIdx];
+        }
+        bucket.pop();
+      }
+    }
+
+    return { images: picked, candidateCount };
   }
 
   private buildRandomPoolCacheKey(params: {
@@ -940,6 +1470,7 @@ export class DatabaseService {
     orientation?: OrientationFilter;
     providers?: string[];
     includeTelegram?: boolean;
+    excludeIds?: string[];
     excludeOwnerNodeIds?: string[];
     excludeNodeProviders?: ExcludedNodeProvider[];
     timeWeighting?: TimeWeightingOptions;
@@ -967,6 +1498,63 @@ export class DatabaseService {
     if (!baseWhere) {
       params.metrics?.addDbQueries(0);
       return { images: [], queryCount: 0, candidateCount: 0 };
+    }
+
+    // 热路径优先：紧凑内存图片目录（预热后 0 DB 查询，TTL 60s + 后台 SWR 刷新）
+    const catalogMaxEntries = getImageCatalogMaxEntries();
+    if (catalogMaxEntries > 0) {
+      const now = Date.now();
+      if (this.imageCatalogLoaded) {
+        if (
+          now > this.imageCatalogExpiresAt &&
+          now >= this.imageCatalogNextRetryAt &&
+          !this.imageCatalogInflight
+        ) {
+          void this.refreshImageCatalog(catalogMaxEntries);
+        }
+        const selected = this.selectFromImageCatalog({
+          count,
+          groupIds: params.groupIds,
+          orientation: params.orientation,
+          providers: params.providers,
+          includeTelegram,
+          excludeIds: params.excludeIds,
+          excludeOwnerNodeIds: params.excludeOwnerNodeIds,
+          excludeNodeProviders: params.excludeNodeProviders,
+          timeWeighting: params.timeWeighting
+        });
+        params.metrics?.addDbQueries(0);
+        return {
+          images: selected.images,
+          queryCount: 0,
+          candidateCount: selected.candidateCount
+        };
+      }
+
+      if (now >= this.imageCatalogOverflowUntil && now >= this.imageCatalogNextRetryAt) {
+        const isInitiator = !this.imageCatalogInflight;
+        const status = await this.refreshImageCatalog(catalogMaxEntries);
+        if (status === 'loaded' && this.imageCatalogLoaded) {
+          const coldQueryCount = isInitiator ? 1 : 0;
+          const selected = this.selectFromImageCatalog({
+            count,
+            groupIds: params.groupIds,
+            orientation: params.orientation,
+            providers: params.providers,
+            includeTelegram,
+            excludeIds: params.excludeIds,
+            excludeOwnerNodeIds: params.excludeOwnerNodeIds,
+            excludeNodeProviders: params.excludeNodeProviders,
+            timeWeighting: params.timeWeighting
+          });
+          params.metrics?.addDbQueries(coldQueryCount);
+          return {
+            images: selected.images,
+            queryCount: coldQueryCount,
+            candidateCount: selected.candidateCount
+          };
+        }
+      }
     }
 
     const poolKey = this.buildRandomPoolCacheKey({
@@ -1013,7 +1601,7 @@ export class DatabaseService {
 
     // 命中候选 ID 池：O(1) 内存抽样 + 单次主键 findUnique
     if (poolEntries && poolEntries.length > 0) {
-      const excludeSet = new Set<string>();
+      const excludeSet = new Set<string>(params.excludeIds || []);
       for (let index = 0; index < count; index += 1) {
         const pick = this.pickCandidateIdFromPool(poolEntries, excludeSet, params.timeWeighting);
         candidateCount = Math.max(candidateCount, pick.candidateCount);
@@ -1047,7 +1635,7 @@ export class DatabaseService {
         providers: params.providers,
         includeTelegram,
         orientation: params.orientation,
-        excludeIds: images.map((image) => image.id),
+        excludeIds: [...(params.excludeIds || []), ...images.map((image) => image.id)],
         excludeOwnerNodeIds: params.excludeOwnerNodeIds,
         excludeNodeProviders: params.excludeNodeProviders
       });
@@ -1125,6 +1713,7 @@ export class DatabaseService {
       });
 
       console.log(`图片已保存: ${id}`);
+      this.writeThroughCatalogUpsert(image as CatalogImageRow);
       this.invalidateGroupCache();
       this.invalidateStatsCache();
 
@@ -1363,6 +1952,9 @@ export class DatabaseService {
         });
       });
 
+      if (updates.groupId !== undefined) {
+        this.writeThroughCatalogUpdateGroup([image.id], image.groupId ?? null);
+      }
       this.invalidateGroupCache();
 
       return {
@@ -1464,6 +2056,9 @@ export class DatabaseService {
         timeout: 30000
       });
 
+      if (updatedIds.length > 0 && updates.groupId !== undefined) {
+        this.writeThroughCatalogUpdateGroup(updatedIds, updates.groupId || null);
+      }
       this.invalidateGroupCache();
       return { updatedIds, failedIds };
     } catch (error) {
@@ -1496,6 +2091,7 @@ export class DatabaseService {
       });
 
       console.log(`图片已删除: ${id}`);
+      this.writeThroughCatalogDelete([id]);
       this.invalidateGroupCache();
       this.invalidateStatsCache();
     } catch (error) {
@@ -1584,6 +2180,9 @@ export class DatabaseService {
         timeout: 30000
       });
 
+      if (result.deletedIds.length > 0) {
+        this.writeThroughCatalogDelete(result.deletedIds);
+      }
       this.invalidateGroupCache();
       this.invalidateStatsCache();
       return result;
@@ -1776,6 +2375,7 @@ export class DatabaseService {
       });
 
       console.log(`分组已删除: ${id}`);
+      this.writeThroughCatalogClearGroup(id);
       this.invalidateGroupCache();
       this.invalidateStatsCache();
     } catch (error) {
@@ -2024,6 +2624,10 @@ export class DatabaseService {
       await prisma.group.deleteMany();
       await prisma.aPIConfig.deleteMany();
       await prisma.counter.deleteMany();
+      this.invalidateGroupCache();
+      this.invalidateAPIConfigCache();
+      this.invalidateSwarmConfigCache();
+      this.resetImageCatalog();
       console.log('数据库已清理');
     } catch (error) {
       throw new DatabaseError('清理数据库失败', error);
