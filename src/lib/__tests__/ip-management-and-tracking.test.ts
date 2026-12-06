@@ -424,4 +424,36 @@ describe('ip-management whole-table snapshot cache (Phase 4A)', () => {
     expect(mockPrisma.iPTotalAccess.upsert).toHaveBeenCalledTimes(1);
     expect(mockPrisma.iPRateLimit.findUnique).not.toHaveBeenCalled();
   });
+
+  it('prisma 代理属性读取同步抛错（如 jsdom 浏览器 PrismaClient Proxy）时应安全 fail-open', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const originalBannedIPDescriptor = Object.getOwnPropertyDescriptor(mockPrisma, 'bannedIP');
+    const originalRateLimitDescriptor = Object.getOwnPropertyDescriptor(mockPrisma, 'iPRateLimit');
+
+    Object.defineProperty(mockPrisma, 'bannedIP', {
+      configurable: true,
+      get() {
+        throw new Error('PrismaClient is unable to run in this browser environment');
+      }
+    });
+    Object.defineProperty(mockPrisma, 'iPRateLimit', {
+      configurable: true,
+      get() {
+        throw new Error('PrismaClient is unable to run in this browser environment');
+      }
+    });
+
+    try {
+      await expect(isIPBanned('198.51.100.200')).resolves.toBe(false);
+      await expect(getIPRateLimit('198.51.100.200')).resolves.toBeNull();
+    } finally {
+      if (originalBannedIPDescriptor) {
+        Object.defineProperty(mockPrisma, 'bannedIP', originalBannedIPDescriptor);
+      }
+      if (originalRateLimitDescriptor) {
+        Object.defineProperty(mockPrisma, 'iPRateLimit', originalRateLimitDescriptor);
+      }
+      consoleErrorSpy.mockRestore();
+    }
+  });
 });

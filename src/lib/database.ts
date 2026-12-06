@@ -778,7 +778,17 @@ export class DatabaseService {
       return this.imageCatalogInflight;
     }
 
-    if (maxEntries <= 0 || typeof prisma.image?.findMany !== 'function') {
+    if (maxEntries <= 0) {
+      return Promise.resolve('fallback');
+    }
+
+    let hasFindMany = false;
+    try {
+      hasFindMany = typeof prisma.image?.findMany === 'function';
+    } catch {
+      hasFindMany = false;
+    }
+    if (!hasFindMany) {
       return Promise.resolve('fallback');
     }
 

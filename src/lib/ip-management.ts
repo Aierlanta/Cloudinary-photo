@@ -54,6 +54,15 @@ function parseExpiresAtMs(expiresAt: Date | string | null | undefined): number |
   return Number.isFinite(ms) ? ms : null;
 }
 
+function hasPrismaDelegateMethod(delegateGetter: () => unknown, method: string): boolean {
+  try {
+    const delegate = delegateGetter() as Record<string, unknown> | null | undefined;
+    return typeof delegate?.[method] === 'function';
+  } catch {
+    return false;
+  }
+}
+
 function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void {
   if (cache.has(key)) {
     cache.delete(key);
@@ -95,7 +104,7 @@ function refreshBannedIPSnapshot(): Promise<SnapshotLoadStatus> {
     return bannedIPSnapshotInflight;
   }
 
-  if (typeof prisma.bannedIP?.findMany !== 'function') {
+  if (!hasPrismaDelegateMethod(() => prisma.bannedIP, 'findMany')) {
     return Promise.resolve('fallback');
   }
 
@@ -169,7 +178,7 @@ function refreshRateLimitSnapshot(): Promise<SnapshotLoadStatus> {
     return rateLimitSnapshotInflight;
   }
 
-  if (typeof prisma.iPRateLimit?.findMany !== 'function') {
+  if (!hasPrismaDelegateMethod(() => prisma.iPRateLimit, 'findMany')) {
     return Promise.resolve('fallback');
   }
 
@@ -238,17 +247,21 @@ function lookupBannedIPFromSnapshot(ip: string, now: number): boolean {
 
   // 快照中该封禁已过期：立即从内存移除并异步清理 DB，避免阻塞热路径
   bannedIPSnapshot.delete(ip);
-  if (typeof prisma.bannedIP?.deleteMany === 'function') {
-    void Promise.resolve(
-      prisma.bannedIP.deleteMany({
-        where: {
-          ip,
-          expiresAt: {
-            lt: new Date(now),
+  if (hasPrismaDelegateMethod(() => prisma.bannedIP, 'deleteMany')) {
+    try {
+      void Promise.resolve(
+        prisma.bannedIP.deleteMany({
+          where: {
+            ip,
+            expiresAt: {
+              lt: new Date(now),
+            },
           },
-        },
-      })
-    ).catch(() => {});
+        })
+      ).catch(() => {});
+    } catch {
+      // 忽略浏览器 Proxy 等环境同步抛错
+    }
   }
   return false;
 }
@@ -376,7 +389,7 @@ export async function isIPBanned(ip: string): Promise<boolean> {
     return lookupBannedIPFromSnapshot(ip, now);
   }
 
-  if (typeof prisma.bannedIP?.findMany !== 'function') {
+  if (!hasPrismaDelegateMethod(() => prisma.bannedIP, 'findMany')) {
     return isIPBannedPerIPFallback(ip);
   }
 
@@ -546,7 +559,7 @@ export async function getIPRateLimit(ip: string) {
     return rateLimitSnapshot.get(ip) ?? null;
   }
 
-  if (typeof prisma.iPRateLimit?.findMany !== 'function') {
+  if (!hasPrismaDelegateMethod(() => prisma.iPRateLimit, 'findMany')) {
     return getIPRateLimitPerIPFallback(ip);
   }
 
