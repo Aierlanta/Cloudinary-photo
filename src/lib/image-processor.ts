@@ -195,11 +195,13 @@ function clampQuality(value?: number): number | undefined {
   return Math.max(1, Math.min(100, Math.round(value)));
 }
 
+type SharpInstance = ReturnType<typeof sharp>;
+
 function applyOutputFormat(
-  sharpInstance: sharp.Sharp,
+  sharpInstance: SharpInstance,
   format: OutputFormat,
   quality?: number
-): sharp.Sharp {
+): SharpInstance {
   const clampedQuality = clampQuality(quality);
 
   switch (format) {
