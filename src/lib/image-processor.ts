@@ -236,6 +236,60 @@ function applyOutputFormat(
 }
 
 /**
+ * 通过文件头魔数快速识别常见图片格式（零 Sharp 解码开销）
+ */
+export function detectBufferOutputFormat(buffer: Buffer): OutputFormat | null {
+  if (!buffer || buffer.length < 3) {
+    return null;
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buffer.length >= 12 &&
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
+  ) {
+    return 'webp';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'jpeg';
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buffer.length >= 6 &&
+    buffer[0] === 0x47 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x38 &&
+    (buffer[4] === 0x37 || buffer[4] === 0x39) &&
+    buffer[5] === 0x61
+  ) {
+    return 'gif';
+  }
+  return null;
+}
+
+/**
  * 调整输出图片的格式与质量
  */
 export async function convertImageOutput(
@@ -243,7 +297,14 @@ export async function convertImageOutput(
   options: { format: OutputFormat; quality?: number }
 ): Promise<{ buffer: Buffer; mimeType: string }> {
   const { format, quality } = options;
-  const buffer = await applyOutputFormat(sharp(imageBuffer), format, quality).toBuffer();
+  const clampedQuality = clampQuality(quality);
+  if (typeof clampedQuality === 'undefined' && detectBufferOutputFormat(imageBuffer) === format) {
+    return {
+      buffer: imageBuffer,
+      mimeType: OUTPUT_MIME_MAP[format]
+    };
+  }
+  const buffer = await applyOutputFormat(sharp(imageBuffer), format, clampedQuality).toBuffer();
   return {
     buffer,
     mimeType: OUTPUT_MIME_MAP[format]
@@ -300,13 +361,28 @@ export async function transformImagePipeline(
   options: ImageTransformPipelineOptions
 ): Promise<{ buffer: Buffer; mimeType: string }> {
   const { transparency, width, height, fit, format, quality, fallbackMimeType } = options;
+  const clampedQuality = clampQuality(quality);
   const needsResize = Boolean(width || height);
-  const needsEncode = Boolean(format || typeof quality !== 'undefined');
+  const needsEncode = Boolean(format || typeof clampedQuality !== 'undefined');
 
   if (!transparency && !needsResize && !needsEncode) {
     return {
       buffer: imageBuffer,
       mimeType: fallbackMimeType || 'image/jpeg'
+    };
+  }
+
+  // 源图魔数已与目标格式一致且无需缩放/透明度/显式重设质量时，零 CPU 原样直通
+  if (
+    !transparency &&
+    !needsResize &&
+    typeof clampedQuality === 'undefined' &&
+    format &&
+    detectBufferOutputFormat(imageBuffer) === format
+  ) {
+    return {
+      buffer: imageBuffer,
+      mimeType: OUTPUT_MIME_MAP[format]
     };
   }
 
